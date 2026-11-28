@@ -740,9 +740,21 @@ def reduce_replicated_grads(params: Iterable[tuple[str, torch.Tensor]]) -> None:
         grads_by_group.setdefault(group, []).append(grad)
 
     for group, grads in grads_by_group.items():
-        with dist._coalescing_manager(group=group):
-            for grad in grads:
-                dist.all_reduce(grad, dist.ReduceOp.SUM, group=group)
+        if len(grads) > 1:
+            # One flat-buffer all_reduce instead of N small ones: elementwise SUM is
+            # layout-independent, so the result is bitwise identical to the per-grad
+            # all_reduces this replaces (HCCL small-op latency dominates at this size).
+            flat = torch.cat([g.reshape(-1) for g in grads])
+            dist.all_reduce(flat, dist.ReduceOp.SUM, group=group)
+            offset = 0
+            for g in grads:
+                n = g.numel()
+                g.copy_(flat.narrow(0, offset, n).view_as(g))
+                offset += n
+        else:
+            with dist._coalescing_manager(group=group):
+                for grad in grads:
+                    dist.all_reduce(grad, dist.ReduceOp.SUM, group=group)
 
 
 class PrecisionPolicy:

@@ -42,17 +42,22 @@ def _seq_ctx(seq_len: int, device: str) -> SequenceContext:
 
 
 def _init_uninitialized_moe_params(layer) -> None:
-    """``MoEGate.weight`` and ``GroupedLinear.weight`` (the routed-expert weights) are left
-    ``torch.empty`` -- real models initialize them through the top-level
-    ``MoE.init_weights()`` pass, which these standalone decoder-layer tests don't run.
-    ``torch.empty`` doesn't consume the RNG stream, so two independently-constructed layers
-    (even from the same seed) get *different* uninitialized garbage here -- fill
-    deterministically so forward doesn't propagate that garbage, and so the two-layer
-    equivalence tests compare like-for-like weights."""
+    """``MoEGate.weight``, ``GroupedLinear.weight`` (the routed-expert weights) and the
+    ``NoAuxRouter.e_score_correction_bias`` buffer are left ``torch.empty`` -- real models
+    initialize them through the top-level ``MoE.init_weights()`` pass, which these standalone
+    decoder-layer tests don't run.  ``torch.empty`` doesn't consume the RNG stream, so two
+    independently-constructed layers (even from the same seed) get *different* uninitialized
+    garbage here -- and in a warm process the allocator hands each arm a different dirty block
+    (a fresh process gets zeroed pages, which is why these tests pass when run alone).  The
+    router bias feeds ``sigmoid(logits) + bias`` top-k selection, so differing garbage flips
+    expert routing and breaks the two-layer equivalence tests.  Fill deterministically so
+    forward doesn't propagate that garbage, and so the two-layer equivalence tests compare
+    like-for-like weights."""
     with torch.no_grad():
         layer.gate.weight.normal_(mean=0.0, std=0.02)
         layer.experts.fused_w1w3.weight.normal_(mean=0.0, std=0.02)
         layer.experts.fused_w2.weight.normal_(mean=0.0, std=0.02)
+        layer.gate.router.e_score_correction_bias.zero_()
 
 
 def _dense_kwargs(mhc_cfg):

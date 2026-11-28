@@ -53,8 +53,9 @@ def _register_hc_params(module: torch.nn.Module, *, site: str, mhc_cfg: MHCConfi
     # dtype here is not what keeps it -- `fully_shard` upcasts every trainable parameter to an
     # fp32 master and then casts to `MixedPrecisionPolicy.param_dtype` for the forward. What
     # keeps `base`/`scale` in fp32 compute is `fp32_param_names` below, which excludes them from
-    # FSDP entirely; `fn` is intentionally not pinned (`hc_pre` casts it to the activation dtype
-    # anyway, and ignored parameters are replicated rather than sharded).
+    # FSDP entirely; `fn` is pinned the same way -- both mHC faces need the fp32 master (the
+    # fused op hi-lo-splits it, eager feeds `fp32_linear`), and with FSDP's default bf16
+    # materialization the forward would only see bf16-valued weights.
     #
     # Declared per instance, not on the class: the MTP layer builds with `mhc_cfg=None` and has no
     # `hc_*` parameters at all, so a class-level declaration would fail resolution for it.
@@ -64,7 +65,7 @@ def _register_hc_params(module: torch.nn.Module, *, site: str, mhc_cfg: MHCConfi
     setattr(
         module,
         "fp32_param_names",
-        (*getattr(module, "fp32_param_names", ()), f"hc_{site}_base", f"hc_{site}_scale"),
+        (*getattr(module, "fp32_param_names", ()), f"hc_{site}_fn", f"hc_{site}_base", f"hc_{site}_scale"),
     )
 
 

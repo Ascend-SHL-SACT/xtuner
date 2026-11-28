@@ -47,9 +47,6 @@ try:  # fused NPU mHC kernels (triton-ascend); absent on CPU / reference boxes
         MHC_SINKHORN_FUSED as _MHC_SINKHORN_FUSED,
     )
     from xtuner.v1.ops.mhc_fused import (
-        _hc_post_eager_matmul,
-    )
-    from xtuner.v1.ops.mhc_fused import (
         hc_collapse as _hc_collapse,
     )
     from xtuner.v1.ops.mhc_fused import (
@@ -63,7 +60,6 @@ try:  # fused NPU mHC kernels (triton-ascend); absent on CPU / reference boxes
     )
 except ImportError:  # pragma: no cover - triton-less environments
     _mhc_norm_linear = None  # type: ignore[assignment]
-    _hc_post_eager_matmul = None  # type: ignore[assignment]
     _hc_split_sinkhorn_fused = None  # type: ignore[assignment]
     _hc_combine = None  # type: ignore[assignment]
     _hc_collapse = None  # type: ignore[assignment]
@@ -83,15 +79,10 @@ __all__ = ["MHCConfig", "hc_split_sinkhorn", "hc_pre", "hc_post"]
 # doc/progress.md F4) rather than silently wired to a nonexistent module.
 _USE_MHC_KERNELS = os.getenv("XTUNER_USE_MHC_KERNELS", "0") == "1"
 
-# Debug-only parity escape for NPU: XTUNER_HC_POST_FUSED=0 restores the HF
-# broadcast form (_hc_post_eager, fp32) for regression bisecting. The default NPU
-# numerics are deliberately the matmul form (_hc_post_eager_matmul, approved
-# 1.9e-4 loss deviation from the broadcast form) -- the two forms are close but
-# NOT bit-identical on NPU, and the broadcast form costs ~14 s/step at the 30B
-# shape (materializes the [B, S, H, H, D] intermediate); never set 0 for
-# production runs. The flag is defined in xtuner.v1.ops.mhc_fused and imported
-# above. After the mainline fp32-math sync, the broadcast form is fp32-exact,
-# so bit-comparisons should anchor on the matmul form, not on it.
+# Debug-only parity escape for NPU: XTUNER_HC_POST_FUSED=0 runs the HF broadcast form
+# (_hc_post_eager, fp32) instead of the fused triton combine. The faces are bitwise-equal
+# in the forward (and in the d_x / d_res grads), so the escape is for regression
+# bisecting, not a numerics difference.
 
 
 class MHCConfig(BaseModel):
@@ -207,6 +198,8 @@ def hc_pre(
     Args:
         x (Tensor): Hidden states, shape ``[B, S, hc_mult, hidden_size]``.
         hc_fn (Tensor): Mixing projection, shape ``[(2 + hc_mult) * hc_mult, hc_mult * hidden_size]``.
+            Pinned fp32 (``fp32_param_names``); the shared precision contract lives in
+            ``mhc_fused.mhc_norm_linear``.
         hc_scale (Tensor): Sub-block scales, shape ``[3]``.
         hc_base (Tensor): Per-slot bias, shape ``[(2 + hc_mult) * hc_mult]``.
         hc_mult (int): Number of streams (``H``).
@@ -231,9 +224,10 @@ def hc_pre(
     # fall back internally (``None`` return / device+hc_mult gate) and the eager chain
     # below is the CPU reference; the readout is the fused triton collapse by default,
     # with XTUNER_HC_COLLAPSE_FUSED=0 falling back to eager.
+    # hc_fn is pinned fp32 (fp32_param_names): both faces consume the fp32 master uncast.
     fused_mixes = None
     if _mhc_norm_linear is not None and x_flat.device.type == "npu":
-        fused_mixes = _mhc_norm_linear(x_flat.reshape(-1, x_flat.size(-1)), hc_fn.to(dtype), norm_eps)
+        fused_mixes = _mhc_norm_linear(x_flat.reshape(-1, x_flat.size(-1)), hc_fn, norm_eps)
     if fused_mixes is not None:
         mixes: Tensor = fused_mixes.view(shape[0], shape[1], -1)
     else:
@@ -325,11 +319,9 @@ def hc_post(x: Tensor, residual: Tensor, post: Tensor, comb: Tensor) -> Tensor:
         # xtuner.v1.ops.mhc_fused.
         elif _hc_combine is not None:
             out = _hc_combine(post, comb, x, residual)
-        elif _hc_post_eager_matmul is not None:
-            out = _hc_post_eager_matmul(x, residual, post, comb)
         else:
             # mhc_fused failed to import (triton-less NPU box): fall back to the pure-torch
-            # broadcast form, which is NPU-safe and bit-comparable against HEAD.
+            # broadcast form, which is NPU-safe and bitwise-equal to the fused face.
             out = _hc_post_eager(x, residual, post, comb)
         if guard_state is not None:
             arm_hc_post_bwd_guard(out, x, post, comb, residual, guard_state)

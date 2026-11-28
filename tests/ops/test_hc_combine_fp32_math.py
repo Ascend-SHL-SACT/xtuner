@@ -5,14 +5,14 @@ fp32 的 post/comb 载入值经 _bf16_round 重新舍入到 bf16 网格(复刻 e
 fp32 梯度 d_post/d_comb 的累加结果也被强制 bf16 round-trip 后存储。而生产上 sinkhorn
 mixes 本身是 fp32 产出的,这层多余的重舍入使 backward 的 d_post/d_comb 相对 fp64 参考
 的最大相对误差达到 ~2.9e-3 / ~2.4e-3,bf16 损伤重新进入 sinkhorn mixes,表现为训练
-grad_norm 不稳。修复(commit 1ea0413a)引入模块开关 ``HC_COMBINE_TRITON_FP32``:默认
-fp32 模式下 post/comb 从载入、每个 fwd/bwd 乘积、直到 d_post/d_comb 的 fp32 存储全程
-保持 fp32,与 native cann_ops_transformer mhc_post 端到端对齐,d_post/d_comb 相对误差
-降到 ~1.5e-7;开关置 False 则逐位恢复 HEAD 复刻语义。
+grad_norm 不稳。修复(commit 1ea0413a)使 post/comb 从载入、每个 fwd/bwd 乘积、直到
+d_post/d_comb 的 fp32 存储全程保持 fp32,与 native cann_ops_transformer mhc_post
+端到端对齐,d_post/d_comb 相对误差降到 ~1.5e-7(该修复最初以模块开关
+``HC_COMBINE_TRITON_FP32`` 提供双模式,HEAD 复刻面随后随方案收敛删除,现仅保留
+fp32 单一路径)。
 
 TestHcCombineFp32Math
     test_fp32_mode_grads_match_fp64_reference    核心回归:d_post/d_comb 相对 fp64 参考 <1e-6(旧实现 ~2.4e-3,必失败)
-    test_head_mode_bitwise_matches_eager         HEAD 模式 fwd 与 _combine_eager 逐位相等(torch.equal)
     test_bf16_post_comb_forward_backward         bf16 post/comb 入参路径前向+反向可用(形状/dtype/有限值)
     test_native_mhc_post_cross_consistency       (cann_ops 可用时)fp32 模式与 native mhc_post 梯度交叉一致 <1e-6
 
@@ -43,23 +43,6 @@ except Exception:  # pragma: no cover - wrapper package absent
 
 DEV = "npu" if _NPU_AVAILABLE else "cpu"
 _PROD_HC = 4
-
-
-@contextmanager
-def _hc_combine_mode(fp32: bool):
-    """临时切换 triton hc_combine 精度模式;退出时恢复原值并复位 persistent-grid probe。
-
-    kernel 的 FP32_MATH 是 launch 时读取的模块变量,_TRITON_MAX_PROGS 缓存的 NaN 哨兵
-    probe 结果与模式绑定,切换后必须置 None 强制重测。
-    """
-    old = mhc.HC_COMBINE_TRITON_FP32
-    mhc.HC_COMBINE_TRITON_FP32 = fp32
-    mhc._TRITON_MAX_PROGS[0] = None
-    try:
-        yield
-    finally:
-        mhc.HC_COMBINE_TRITON_FP32 = old
-        mhc._TRITON_MAX_PROGS[0] = None
 
 
 def _combine_triton(post, comb, out, res):
@@ -167,16 +150,15 @@ class TestHcCombineFp32Math:
         B, T, HC, D = 1, 4096, _PROD_HC, 5120
         torch.manual_seed(0)
         post, comb, out, res = _prod_contract_inputs(B, T, HC, D, seed=0)
-        with _hc_combine_mode(fp32=True):
-            p = post.clone().requires_grad_(True)
-            c = comb.clone().requires_grad_(True)
-            o = out.clone().requires_grad_(True)
-            r = res.clone().requires_grad_(True)
-            new = _combine_triton(p, c, o, r)
-            assert new.shape == res.shape, f"new 形状 {tuple(new.shape)} != res 形状 {tuple(res.shape)}"
-            assert new.dtype == torch.bfloat16, f"new dtype {new.dtype} != bfloat16"
-            grad = torch.randn(B, T, HC, D, device=DEV, dtype=torch.bfloat16)
-            new.backward(grad)
+        p = post.clone().requires_grad_(True)
+        c = comb.clone().requires_grad_(True)
+        o = out.clone().requires_grad_(True)
+        r = res.clone().requires_grad_(True)
+        new = _combine_triton(p, c, o, r)
+        assert new.shape == res.shape, f"new 形状 {tuple(new.shape)} != res 形状 {tuple(res.shape)}"
+        assert new.dtype == torch.bfloat16, f"new dtype {new.dtype} != bfloat16"
+        grad = torch.randn(B, T, HC, D, device=DEV, dtype=torch.bfloat16)
+        new.backward(grad)
         assert p.grad is not None and c.grad is not None and o.grad is not None and r.grad is not None
         assert p.grad.dtype == torch.float32, f"d_post dtype {p.grad.dtype} != float32(post 为 fp32)"
         assert c.grad.dtype == torch.float32, f"d_comb dtype {c.grad.dtype} != float32(comb 为 fp32)"
@@ -201,39 +183,13 @@ class TestHcCombineFp32Math:
         assert errs["d_out"] < 5e-3, f"d_out 相对 fp64 参考误差 {errs['d_out']:.3e} >= 5e-3;全部误差 [{diag}]"
         assert errs["d_res"] < 5e-3, f"d_res 相对 fp64 参考误差 {errs['d_res']:.3e} >= 5e-3;全部误差 [{diag}]"
 
-    def test_head_mode_bitwise_matches_eager(self):
-        """HEAD 保护:HC_COMBINE_TRITON_FP32=False 时 fwd 与 _combine_eager 逐位相等。
-
-        用网格输入(见 _grid_inputs):所有中间值 fp32 精确、任意累加顺序不变,
-        torch.equal 的成立不依赖 NPU matmul 内部顺序;同时三个 bf16 舍入点(载入、
-        mul、matmul、final add)全部被行使,舍入位置错误会立刻打破逐位相等。
-        随机连续值输入在当前 CANN 栈上存在 ~1e-7 概率的 1-ULP 边界差异(eager
-        matmul 内部累加顺序所致,与 triton 实现无关),不适合做逐位断言。
-        并验证开关确实切换行为:同输入下 fp32 模式前向与 HEAD 模式显著不同。
-        """
-        B, T, D = 1, 2048, 5120
-        post, comb, out, res = _grid_inputs(B, T, D, seed=11)
-        with _hc_combine_mode(fp32=False):
-            new_head = _combine_triton(post, comb, out, res)
-        with _hc_combine_mode(fp32=True):
-            new_fp32 = _combine_triton(post, comb, out, res)
-        eager = mhc._combine_eager(post, comb, out, res)
-
-        if not torch.equal(new_head, eager):
-            mismatch = (new_head != eager)
-            n = mismatch.sum().item()
-            idx = mismatch.nonzero()[0].tolist()
-            raise AssertionError(
-                f"HEAD 模式(HC_COMBINE_TRITON_FP32=False)前向与 _combine_eager 不再逐位相等: "
-                f"{n}/{new_head.numel()} 个元素不一致, 首个不一致点 {idx}: "
-                f"head={new_head[tuple(idx)].item()}, eager={eager[tuple(idx)].item()}"
-            )
-        assert torch.equal(new_head, eager), "HEAD 模式前向必须与 _combine_eager 逐位相等"
-
-        differ_frac = (new_head != new_fp32).sum().item() / new_head.numel()
-        assert differ_frac >= 0.01, (
-            f"HC_COMBINE_TRITON_FP32 开关未生效: 同一网格输入下 fp32 模式与 HEAD 模式前向仅 "
-            f"{differ_frac:.4%} 元素不同(应 >=1%), fp32 模式的 mul/matmul 无 bf16 舍入点未体现"
+    @staticmethod
+    def _head_broadcast_reference(post, comb, out, res):
+        """HEAD bf16 系数面参照:与生产 fallback 同式的广播链(matmul 段用
+        torch.matmul 与 kernel 的 _cmac4 同为单次舍入的 matmul 语义)。"""
+        dtype = res.dtype
+        return post.to(dtype).unsqueeze(-1) * out.unsqueeze(-2) + torch.matmul(
+            comb.to(dtype).transpose(-1, -2), res
         )
 
     def test_bf16_post_comb_forward_backward(self):
@@ -248,8 +204,7 @@ class TestHcCombineFp32Math:
         comb_b = torch.randn(B, T, HC, HC, device=DEV, dtype=torch.bfloat16).requires_grad_(True)
         out = torch.randn(B, T, D, device=DEV, dtype=torch.bfloat16)
         res = torch.randn(B, T, HC, D, device=DEV, dtype=torch.bfloat16)
-        with _hc_combine_mode(fp32=True):
-            new = mhc.hc_combine(post_b, comb_b, out, res)
+        new = mhc.hc_combine(post_b, comb_b, out, res)
         assert new.shape == res.shape, f"bf16 路径 new 形状 {tuple(new.shape)} != {tuple(res.shape)}"
         assert new.dtype == torch.bfloat16, f"bf16 路径 new dtype {new.dtype} != bfloat16"
         assert torch.isfinite(new).all().item(), "bf16 路径前向出现 NaN/Inf"
@@ -275,12 +230,11 @@ class TestHcCombineFp32Math:
         post, comb, out, res = _prod_contract_inputs(B, T, HC, D, seed=0)
         grad = torch.randn(B, T, HC, D, device=DEV, dtype=torch.bfloat16)
 
-        with _hc_combine_mode(fp32=True):
-            p1 = post.clone().requires_grad_(True)
-            c1 = comb.clone().requires_grad_(True)
-            o1 = out.clone().requires_grad_(True)
-            r1 = res.clone().requires_grad_(True)
-            _combine_triton(p1, c1, o1, r1).backward(grad)
+        p1 = post.clone().requires_grad_(True)
+        c1 = comb.clone().requires_grad_(True)
+        o1 = out.clone().requires_grad_(True)
+        r1 = res.clone().requires_grad_(True)
+        _combine_triton(p1, c1, o1, r1).backward(grad)
 
         p2 = post.clone().requires_grad_(True)
         c2 = comb.clone().requires_grad_(True)
