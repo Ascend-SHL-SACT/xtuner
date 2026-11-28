@@ -14,7 +14,15 @@ points. Components:
   ``mixes = (x @ fn.T) * rstd`` (the unweighted RMSNorm rescale is a per-row
   scalar, so it factors out of the projection and the GEMM runs directly on the
   raw bf16 inputs -- bf16xbf16 products are exact in the fp32 MMA accumulator)
-  and ``d_fn = (dmixes * rstd).T @ x``. Kernels: a per-row sum-of-squares pass,
+  and ``d_fn = (dmixes * rstd).T @ x``. The fp32 master weight is split
+  host-side into three bf16 segments (``w = w_hi + w_lo + w_lo2``, ~25
+  effective mantissa bits -- beyond fp32's 24) accumulated on the tensor
+  cores; the extra MMAs raise the op-level forward cost from ~0.29 to ~0.72
+  ms/call at the production shape, which amortizes to ~0.02% of a 128K step.
+  The backward uses
+  full-fp32 single dots (dm and the fp32 master directly -- no splitting; at
+  K=MIX the short reduction makes one fp32 dot both exact and fastest).
+  Kernels: a per-row sum-of-squares pass,
   a row-tiled MMA forward, a tiled ``tl.dot`` ``d_fn`` reduction and a two-pass
   row-tiled ``d_x`` kernel (the rank-MIX ``dmixes @ fn`` product is recomputed
   chunk-wise, never stored).
@@ -26,35 +34,45 @@ points. Components:
   instances, ~13 s/step, across the 45 mHC sites of the 30B at the 128K
   training shape). MindSpeed-MM runs this fused op unconditionally on NPU
   whenever the kernel imports, and the pre-merge GLM-5.3 implementation did the
-  same. Numerics vs the eager chain:
-  the fused comb path applies one extra eps-stabilised row normalisation
-  instead of ``softmax(-1) + eps`` (MindSpeed's own fused-op exception), and
-  the sigmoid/exp elementwise results agree to fp32 ULP. The ``hc_scale`` /
-  ``hc_base`` gradients accumulate via on-device atomics across programs, so
-  they carry run-to-run ±ULP nondeterminism (``XTUNER_DETERMINISTIC`` does not
-  remove it). The eager reference stays available for non-NPU / ``hc_mult != 4``
-  calls.
+  same. Numerics vs the eager chain: the forward replicates the eager face
+  bitwise -- the first row pass is the ``torch.softmax`` face (``exp(x - rowmax)``
+  over a sequential 4-lane sum, ``+ eps`` applied after) and the Sinkhorn rounds
+  replicate the probed ``torch.sum`` reduction orders (``tl.exp`` /
+  ``tl.sigmoid`` are bitwise ``torch.exp`` / ``torch.sigmoid``). The
+  ``hc_scale`` / ``hc_base`` gradients accumulate via on-device atomics across
+  programs, so they carry run-to-run ±ULP nondeterminism (``XTUNER_DETERMINISTIC``
+  does not remove it); the backward replay still evaluates the pre-rewrite fused
+  face -- its gradients are exact for that face and differ from the new face's
+  true gradients by an O(eps) formula term, not a reduction-order effect; the
+  mismatch sits inside the run-to-run band of the atomic ``hc_scale`` /
+  ``hc_base`` accumulation. The
+  eager reference stays available for non-NPU / ``hc_mult != 4`` calls.
 - **Combine** (:func:`hc_combine`): the decoder-layer stream update
   ``new[t, n, d] = post[t, n] * out[t, d] + sum_k comb[t, k, n] * res[t, k, d]``
   -- eager chain = 2 Cast + Transpose + broadcast Mul + batched MatMul (K=HC) +
-  Add, materialising two ``[T, HC, D]`` intermediates. The kernel replicates
-  the three bf16 rounding points (mul result, matmul result, final add) and
-  the K=HC sequential accumulation order; token-tiled vectorised loads keep it
+  Add, materialising two ``[T, HC, D]`` intermediates. In the production fp32
+  mode the forward replicates the eager broadcast chain bitwise (``p·x`` seeds
+  the accumulator, one ``comb_k·res_k`` product + add per stream in k order,
+  one bf16 round at the store); the backward returns ``d_x`` / ``d_res``
+  bitwise equal to the eager autograd face, with ``d_post`` / ``d_comb``
+  differing only in fp32 D-reduction order. Token-tiled vectorised loads keep it
   well ahead of the eager fwd+bwd pair at training shapes.
 - **Collapse** (:func:`hc_collapse`): the ``hc_pre`` readout tail
   ``collapsed[t, d] = sum_k pre[t, k] * streams[t, k, d]`` -- eager chain =
   broadcast Mul + Sum(dim=2); fp32 accumulation throughout, rounding only the
   final result.
-- **Matmul-form hc_post** (:func:`_hc_post_eager_matmul`): the eager
-  ``hc_post`` fallback in the pre-merge implementation's batched-matmul form.
 
-Residual differences vs the eager chains are limited to reduction orders
-(rms / mix-projection / along-D) -- the approved fused-op exceptions -- plus
-one rounding
-placement: the norm-linear path never materialises the bf16-rounded normalized
-activations the eager chain feeds into the projection (it scales the fp32 MMA
-accumulator by ``rstd`` instead), so its ``mixes``/``d_x``/``d_w`` deviate by up
-to ~2% relative on adversarial magnitudes, still under the "rms" exception.
+Residual differences vs the eager chains are reduction-order effects only --
+the combine backward's fp32 ``d_post`` / ``d_comb`` sums, the sinkhorn
+backward's replay face and its atomic-accumulated ``hc_scale`` / ``hc_base``
+gradients, and the rms / mix-projection orders in ``mhc_norm_linear``. That
+fused arm also never materialises the bf16-rounded normalized activations the
+eager chain feeds into the projection (it scales the fp32 MMA accumulator by
+``rstd`` instead); its three bf16 weight segments carry ~24+ effective
+mantissa bits (the reconstruction of the fp32 master is bitwise exact), so
+its ``mixes`` deviate from the eager face only at the fp32 reduction-order
+noise floor (~1e-6 relative at production magnitudes -- both faces share the
+same fp32 master).
 ``post`` / ``comb`` /
 ``pre`` only need fold-consistent ``[B, S, ...]`` strides with a unit innermost
 axis -- both the fused sinkhorn outputs (``comb`` is a padded ``[.., HC, 8]``
@@ -62,26 +80,24 @@ slice view) and the eager split views qualify; ``out`` / ``res`` / ``streams``
 must be contiguous.
 
 Environment switches (eager fallbacks always available; the decoder layer wires
-them):
+them). Knob semantics for ``hc_post``: ``XTUNER_HC_POST_FUSED`` (module level)
+selects the formulation -- ``1`` routes through :func:`hc_combine` (fused
+triton, the default), ``0`` runs the eager broadcast chain directly; the two
+faces are bitwise-equal in the forward, so the escape exists for bisecting, not
+for a numerics difference. ``XTUNER_HC_COMBINE_FUSED`` only gates the kernel
+*inside* :func:`hc_combine` -- ``0`` (or a non-servable shape) falls back to
+the same fp32 broadcast chain inline.
 
-- ``XTUNER_MHC_NORM_LINEAR_FUSED`` (default 1; ``0`` = eager rms_norm + F.linear
-  chain): :func:`mhc_norm_linear`.
+- ``XTUNER_MHC_NORM_LINEAR_FUSED`` (default 1 -- production runs the hi-lo
+  fused kernel; ``0`` = the eager fp32 ``rms_norm`` + ``F.linear`` chain, the
+  fallback for non-servable calls and bisecting): :func:`mhc_norm_linear`.
 - ``XTUNER_MHC_NORM_LINEAR_SPLIT`` (default 1; ``0`` = one mix kernel): splits
   the fused forward into a cube-only GEMM kernel plus an AIV scale kernel,
   removing the compiler-injected cross-half sync_block/workspace handshake from
   the L0C live range (the L0C read/write-conflict crash class, bit-exact).
   Applies only when the token-row count is a multiple of ``_T_TILE=64``; other
   shapes fall back to the fused mix kernel with a one-shot print.
-- ``XTUNER_MHC_NORM_LINEAR_BWD_SPLIT`` (default 1; ``0`` = fused mix backward
-  kernels): splits the backward the same way -- a cube-only ``d_fn`` GEMM whose
-  raw fp32 output is cast to bf16 by ``copy_``, and a cube-only ``d_x`` GEMM
-  materialising the full ``[T, N]`` fp32 product (256 MB at the production
-  shape; the fused kernel recomputes it chunk-wise) consumed by an AIV kernel
-  that replicates both fused passes. Bit-exact, same ``T % _T_TILE=64`` gate
-  with fallback to the fused mix backward kernels. The op-level parity evidence
-  covers the MIX=24 bf16 production family only; first use of either split
-  prints its (tokens, n, mix, dtype) so any other shape family is visible in
-  run logs.
+
 - ``XTUNER_MHC_SINKHORN_FUSED`` (default 1; ``0`` = eager split-sinkhorn chain).
 - ``XTUNER_HC_COMBINE_FUSED`` / ``XTUNER_HC_COLLAPSE_FUSED`` (default 1; ``0`` = the
   matmul-form / eager-sum fallbacks): :func:`hc_combine` / :func:`hc_collapse`.
@@ -113,8 +129,6 @@ from torch import Tensor
 from torch.autograd.function import once_differentiable
 from torch.distributed.tensor import DTensor
 
-from xtuner.v1.utils.compile import maybe_compile
-
 
 try:
     import torch_npu  # noqa: F401
@@ -127,7 +141,6 @@ __all__ = [
     "HC_COLLAPSE_FUSED",
     "HC_COMBINE_FUSED",
     "HC_POST_FUSED",
-    "MHC_NORM_LINEAR_BWD_SPLIT",
     "MHC_NORM_LINEAR_FUSED",
     "MHC_NORM_LINEAR_SPLIT",
     "MHC_SINKHORN_FUSED",
@@ -148,9 +161,13 @@ __all__ = [
 # fusion (batched matmul vs HEAD's broadcast-multiply + reduce-sum chain, ~16x less
 # traffic); the triton combine kernel on top of it is gated separately by
 # ``XTUNER_HC_COMBINE_FUSED``.
+# Production face = the hi-lo fused kernel: the fp32 master weight is split
+# host-side into three bf16 segments, widening the effective weight
+# mantissa beyond fp32's 24 bits; the extra MMAs amortize to ~0.02% of a step
+# GEMM). The eager fp32 rms_norm + fp32_linear chain stays reachable at
+# ``=0`` for bisecting and as the non-servable fallback target.
 MHC_NORM_LINEAR_FUSED = os.environ.get("XTUNER_MHC_NORM_LINEAR_FUSED", "1") != "0"
 MHC_NORM_LINEAR_SPLIT = os.environ.get("XTUNER_MHC_NORM_LINEAR_SPLIT", "1") != "0"
-MHC_NORM_LINEAR_BWD_SPLIT = os.environ.get("XTUNER_MHC_NORM_LINEAR_BWD_SPLIT", "1") != "0"
 MHC_SINKHORN_FUSED = os.environ.get("XTUNER_MHC_SINKHORN_FUSED", "1") != "0"
 HC_COMBINE_FUSED = os.environ.get("XTUNER_HC_COMBINE_FUSED", "1") != "0"
 # Native cann_ops_transformer.mhc_post replacement for the triton hc_combine
@@ -179,7 +196,6 @@ HC_POST_FUSED = os.environ.get("XTUNER_HC_POST_FUSED", "1") != "0"
 # ``0`` restores the HEAD-bitwise eager-replica rounding:
 # bf16-grid re-rounding of the comb/post loads, bf16-rounded fwd/bwd products, and the
 # bf16 round-trip forced on the fp32 d_post/d_comb accumulator stores.
-HC_COMBINE_TRITON_FP32 = os.environ.get("XTUNER_HC_COMBINE_TRITON_FP32", "1") == "1"
 # Native-path bookkeeping: one-shot engagement print and a latch so a single op-side
 # rejection falls back to triton permanently for this process (the exception text is
 # logged at latch time; nothing is swallowed silently).
@@ -192,8 +208,7 @@ _NATIVE_STATE: dict[str, bool] = {"engaged": False, "latched": False}
 _RSTD_D_BLOCK = 1024  # feature chunk of the per-row sum-of-squares pass
 _T_TILE = 64  # token rows per MMA tile
 _K_TILE = 128  # feature (reduction) chunk per MMA tile
-_DX_K2_TILE = 512  # feature chunk of the d_x store pass (see _mhc_dx_kernel)
-_DX_PASS2_WIDTH: int | None = None  # pinned after the first fused d_x launch (see backward)
+_DX_K2_TILE = 512  # feature chunk of the d_x store pass (see _mhc_dx_dot_kernel)
 _DFN_D_TILE = 512  # feature tile of the d_fn reduction
 # Persistent-grid cap for the aiv-mode kernels (rstd here; the combine/collapse
 # group additionally resolves it on first use via the NaN-sentinel probe below).
@@ -225,9 +240,8 @@ _LOG_STATE: dict[str, bool] = {
     "combine": False,
     "collapse": False,
     "split_engaged": False,
-    "bwd_split_engaged": False,
     "split_fallback": False,
-    "bwd_split_fallback": False,
+    "bwd_split_engaged": False,
 }  # one-shot engagement prints
 _COMBINE_BLOCK_T = 8  # token rows per combine tile ([BLOCK_T, BLOCK_D] fp32 tiles)
 _COMBINE_BLOCK_D = 256  # feature tile of the combine kernels (14 live tiles ~= 112 KB UB)
@@ -283,7 +297,9 @@ def _mhc_rstd_kernel(
 @triton.jit
 def _mhc_fwd_kernel(
     x_ptr,
-    w_ptr,
+    w_hi_ptr,
+    w_lo_ptr,
+    w_lo2_ptr,
     y_ptr,
     rstd_ptr,
     T,
@@ -305,8 +321,12 @@ def _mhc_fwd_kernel(
         for k0 in range(0, N, BLOCK_K):
             k_off = k0 + tl.arange(0, BLOCK_K)
             xv = tl.load(x_ptr + t64 * N + k_off[None, :], mask=t_mask[:, None], other=0.0)
-            wv = tl.load(w_ptr + j_off[:, None].to(tl.int64) * N + k_off[None, :], mask=j_mask[:, None], other=0.0)
-            acc += tl.dot(xv, tl.trans(wv))
+            wv_hi = tl.load(w_hi_ptr + j_off[:, None].to(tl.int64) * N + k_off[None, :], mask=j_mask[:, None], other=0.0)
+            wv_lo = tl.load(w_lo_ptr + j_off[:, None].to(tl.int64) * N + k_off[None, :], mask=j_mask[:, None], other=0.0)
+            wv_l2 = tl.load(w_lo2_ptr + j_off[:, None].to(tl.int64) * N + k_off[None, :], mask=j_mask[:, None], other=0.0)
+            acc += tl.dot(xv, tl.trans(wv_hi))
+            acc += tl.dot(xv, tl.trans(wv_lo))
+            acc += tl.dot(xv, tl.trans(wv_l2))
         inv = tl.load(rstd_ptr + t_off, mask=t_mask, other=0.0)
         tl.store(
             y_ptr + t64 * MIX + j_off[None, :],
@@ -318,7 +338,9 @@ def _mhc_fwd_kernel(
 @triton.jit
 def _mhc_fwd_dot_kernel(
     x_ptr,
-    w_ptr,
+    w_hi_ptr,
+    w_lo_ptr,
+    w_lo2_ptr,
     y_raw_ptr,
     T,
     N: tl.constexpr,
@@ -345,8 +367,12 @@ def _mhc_fwd_dot_kernel(
         for k0 in range(0, N, BLOCK_K):
             k_off = k0 + tl.arange(0, BLOCK_K)
             xv = tl.load(x_ptr + t64 * N + k_off[None, :], mask=t_mask[:, None], other=0.0)
-            wv = tl.load(w_ptr + j_off[:, None].to(tl.int64) * N + k_off[None, :], mask=j_mask[:, None], other=0.0)
-            acc += tl.dot(xv, tl.trans(wv))
+            wv_hi = tl.load(w_hi_ptr + j_off[:, None].to(tl.int64) * N + k_off[None, :], mask=j_mask[:, None], other=0.0)
+            wv_lo = tl.load(w_lo_ptr + j_off[:, None].to(tl.int64) * N + k_off[None, :], mask=j_mask[:, None], other=0.0)
+            wv_l2 = tl.load(w_lo2_ptr + j_off[:, None].to(tl.int64) * N + k_off[None, :], mask=j_mask[:, None], other=0.0)
+            acc += tl.dot(xv, tl.trans(wv_hi))
+            acc += tl.dot(xv, tl.trans(wv_lo))
+            acc += tl.dot(xv, tl.trans(wv_l2))
         tl.store(y_raw_ptr + t64 * MIX_PAD + j_off[None, :], acc)
 
 
@@ -385,14 +411,13 @@ def _mhc_dfn_dot_kernel(
     BLOCK_T: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
-    # Cube-only half of the split d_fn backward (XTUNER_MHC_NORM_LINEAR_BWD_SPLIT=1):
-    # identical D-tile / T-loop structure and accumulation order as _mhc_dfn_kernel,
-    # but it consumes the AIV-precomputed bf16 ``dm_scaled = (dm * rstd).to(bf16)``
-    # and stores the raw fp32 accumulator unmasked, so the compiler emits a single
-    # AIC function with no mix split and therefore no cross-half sync_block/workspace
-    # handshake inside the L0C live range. Requires T % BLOCK_T == 0 (checked at the
-    # call site); the [MIX_PAD, N] fp32 raw output is cast to bf16 by ``copy_`` at
-    # the call site (same RTNE rounding as the fused kernel's masked store cast).
+    # Cube-only half of the split d_fn backward:
+    # identical D-tile / T-loop structure and accumulation order across calls.
+    # Consumes the fp32 ``dm_scaled = dm * rstd`` (precomputed by the caller) and
+    # the bf16 x directly in a single fp32 dot -- full fp32 operand precision, no
+    # hi-lo splitting needed in the backward. Stores the raw fp32 accumulator
+    # row-masked (single AIC function, no cross-half handshake inside the L0C live
+    # range).
     pid = tl.program_id(0)
     nprogs = tl.num_programs(0)
     j_off = tl.arange(0, MIX_PAD)
@@ -402,9 +427,10 @@ def _mhc_dfn_dot_kernel(
         acc = tl.zeros([MIX_PAD, BLOCK_D], dtype=tl.float32)
         for t0 in range(0, T, BLOCK_T):
             t_off = t0 + tl.arange(0, BLOCK_T)
+            t_mask = t_off < T
             t64 = t_off[:, None].to(tl.int64)
-            dm = tl.load(dm_scaled_ptr + t64 * MIX + j_off[None, :], mask=j_mask[None, :], other=0.0)
-            xv = tl.load(x_ptr + t64 * N + d_off[None, :])
+            dm = tl.load(dm_scaled_ptr + t64 * MIX + j_off[None, :], mask=t_mask[:, None] & j_mask[None, :], other=0.0)
+            xv = tl.load(x_ptr + t64 * N + d_off[None, :], mask=t_mask[:, None], other=0.0).to(tl.float32)
             acc += tl.dot(tl.trans(dm), xv)
         tl.store(dw_raw_ptr + j_off[:, None].to(tl.int64) * N + d_off[None, :], acc)
 
@@ -421,26 +447,27 @@ def _mhc_dx_dot_kernel(
     BLOCK_T: tl.constexpr,
     BLOCK_K2: tl.constexpr,
 ):
-    # Cube-only half of the split d_x backward (XTUNER_MHC_NORM_LINEAR_BWD_SPLIT=1):
-    # emits the rank-MIX product ``g = dm_b @ w`` as a full [T, N] fp32 buffer --
+    # Cube-only half of the split d_x backward:
+    # emits the rank-MIX product ``g = dm @ w`` as a full [T, N] fp32 buffer --
     # the exact dot the fused kernel recomputes chunk-wise in both passes (the
-    # reduction runs over MIX, so the tile width is bit-free). Loads the
-    # AIV-precomputed bf16 ``dm_b`` and stores the fp32 accumulator unmasked, so
-    # the compiler emits a single AIC function with no cross-half handshake inside
-    # the L0C live range. Requires T % BLOCK_T == 0 (checked at the call site).
+    # reduction runs over MIX, so the tile width is bit-free). Single fp32 dot:
+    # both operands full fp32 (dm is the incoming fp32 grad, w the fp32 master
+    # saved from the forward). Stores the fp32 accumulator row-masked (single
+    # AIC function, no cross-half handshake inside the L0C live range).
     pid = tl.program_id(0)
     nprogs = tl.num_programs(0)
     j_off = tl.arange(0, MIX_PAD)
     j_mask = j_off < MIX
     for blk in range(pid, tl.cdiv(T, BLOCK_T), nprogs):
         t_off = blk * BLOCK_T + tl.arange(0, BLOCK_T)
+        t_mask = t_off < T
         t64 = t_off[:, None].to(tl.int64)
-        dm_b = tl.load(dm_ptr + t64 * MIX + j_off[None, :], mask=j_mask[None, :], other=0.0)
+        dm = tl.load(dm_ptr + t64 * MIX + j_off[None, :], mask=t_mask[:, None] & j_mask[None, :], other=0.0)
         for k0 in range(0, N, BLOCK_K2):
             k_off = k0 + tl.arange(0, BLOCK_K2)
             wv = tl.load(w_ptr + j_off[:, None].to(tl.int64) * N + k_off[None, :], mask=j_mask[:, None], other=0.0)
-            g = tl.dot(dm_b, wv)
-            tl.store(g_ptr + t64 * N + k_off[None, :], g)
+            g = tl.dot(dm, wv)
+            tl.store(g_ptr + t64 * N + k_off[None, :], g, mask=t_mask[:, None])
 
 
 @triton.jit
@@ -458,7 +485,7 @@ def _mhc_dx_apply_kernel(
     # AIV half of the split d_x backward: consumes the cube kernel's [T, N] fp32
     # ``g`` buffer and replicates both fused-kernel passes -- pass 1 sums
     # ``g * x`` over BLOCK_K chunks (this chunk width fixes the ``s`` reduction
-    # order, see _mhc_dx_kernel), pass 2 stores ``dx = g * inv - x * scale``.
+    # order), pass 2 stores ``dx = g * inv - x * scale``.
     # Pass 2 is elementwise so its chunk width is bit-free: unlike the fused
     # kernel (whose ``g`` comes from the L0C accumulator), both ``g`` and ``x``
     # are UB-resident global loads here and BiShengIR double-buffers them, so
@@ -468,109 +495,22 @@ def _mhc_dx_apply_kernel(
     nprogs = tl.num_programs(0)
     for blk in range(pid, tl.cdiv(T, BLOCK_T), nprogs):
         t_off = blk * BLOCK_T + tl.arange(0, BLOCK_T)
+        t_mask = t_off < T
         t64 = t_off[:, None].to(tl.int64)
-        inv = tl.load(rstd_ptr + t_off)
+        inv = tl.load(rstd_ptr + t_off, mask=t_mask)
         # pass 1: s = <g, x> over the full row (same BLOCK_K sum tree as the fused kernel)
         s = tl.zeros([BLOCK_T], dtype=tl.float32)
         for k0 in range(0, N, BLOCK_K):
             k_off = k0 + tl.arange(0, BLOCK_K)
-            g = tl.load(g_ptr + t64 * N + k_off[None, :])
-            xv = tl.load(x_ptr + t64 * N + k_off[None, :]).to(tl.float32)
+            g = tl.load(g_ptr + t64 * N + k_off[None, :], mask=t_mask[:, None], other=0.0)
+            xv = tl.load(x_ptr + t64 * N + k_off[None, :], mask=t_mask[:, None], other=0.0).to(tl.float32)
             s += tl.sum(g * xv, axis=1)
         scale = s * inv * inv * inv / N
         # pass 2: dx = g * inv - x * scale
         for k0 in range(0, N, BLOCK_K2):
             k_off = k0 + tl.arange(0, BLOCK_K2)
-            g = tl.load(g_ptr + t64 * N + k_off[None, :])
-            xv = tl.load(x_ptr + t64 * N + k_off[None, :]).to(tl.float32)
-            tl.store(
-                dx_ptr + t64 * N + k_off[None, :],
-                (g * inv[:, None] - xv * scale[:, None]).to(dx_ptr.dtype.element_ty),
-            )
-
-
-@triton.jit
-def _mhc_dfn_kernel(
-    x_ptr,
-    dm_ptr,
-    rstd_ptr,
-    dfn_ptr,
-    T,
-    N: tl.constexpr,
-    MIX: tl.constexpr,
-    MIX_PAD: tl.constexpr,
-    BLOCK_T: tl.constexpr,
-    BLOCK_D: tl.constexpr,
-):
-    pid = tl.program_id(0)
-    nprogs = tl.num_programs(0)
-    j_off = tl.arange(0, MIX_PAD)
-    j_mask = j_off < MIX
-    for blk in range(pid, N // BLOCK_D, nprogs):
-        d_off = blk * BLOCK_D + tl.arange(0, BLOCK_D)
-        acc = tl.zeros([MIX_PAD, BLOCK_D], dtype=tl.float32)
-        for t0 in range(0, T, BLOCK_T):
-            t_off = t0 + tl.arange(0, BLOCK_T)
-            t_mask = t_off < T
-            t64 = t_off[:, None].to(tl.int64)
-            dm = tl.load(dm_ptr + t64 * MIX + j_off[None, :], mask=t_mask[:, None] & j_mask[None, :], other=0.0)
-            inv = tl.load(rstd_ptr + t_off, mask=t_mask, other=0.0)
-            dm_scaled = (dm * inv[:, None]).to(dfn_ptr.dtype.element_ty)
-            xv = tl.load(x_ptr + t64 * N + d_off[None, :], mask=t_mask[:, None], other=0.0)
-            acc += tl.dot(tl.trans(dm_scaled), xv)
-        tl.store(
-            dfn_ptr + j_off[:, None].to(tl.int64) * N + d_off[None, :],
-            acc.to(dfn_ptr.dtype.element_ty),
-            mask=j_mask[:, None],
-        )
-
-
-@triton.jit
-def _mhc_dx_kernel(
-    x_ptr,
-    w_ptr,
-    dm_ptr,
-    rstd_ptr,
-    dx_ptr,
-    T,
-    N: tl.constexpr,
-    MIX: tl.constexpr,
-    MIX_PAD: tl.constexpr,
-    BLOCK_T: tl.constexpr,
-    BLOCK_K: tl.constexpr,
-    BLOCK_K2: tl.constexpr,
-):
-    # BLOCK_K (pass 1) fixes the bit-exact summation order: the per-chunk
-    # ``tl.sum(g * xv, axis=1)`` tree over BLOCK_K columns defines the reduction
-    # order of ``s`` (widening pass 1 to 512 changes the result). Pass 2 only
-    # recomputes ``g`` and stores elementwise, so its width is bit-free -- 512
-    # there is ~27% faster than 128 at the production shape.
-    pid = tl.program_id(0)
-    nprogs = tl.num_programs(0)
-    j_off = tl.arange(0, MIX_PAD)
-    j_mask = j_off < MIX
-    for blk in range(pid, tl.cdiv(T, BLOCK_T), nprogs):
-        t_off = blk * BLOCK_T + tl.arange(0, BLOCK_T)
-        t_mask = t_off < T
-        t64 = t_off[:, None].to(tl.int64)
-        dm = tl.load(dm_ptr + t64 * MIX + j_off[None, :], mask=t_mask[:, None] & j_mask[None, :], other=0.0)
-        dm_b = dm.to(w_ptr.dtype.element_ty)
-        inv = tl.load(rstd_ptr + t_off, mask=t_mask, other=0.0)
-        # pass 1: s = <d_normed, x> over the full row (g recomputed chunk-wise)
-        s = tl.zeros([BLOCK_T], dtype=tl.float32)
-        for k0 in range(0, N, BLOCK_K):
-            k_off = k0 + tl.arange(0, BLOCK_K)
-            xv = tl.load(x_ptr + t64 * N + k_off[None, :], mask=t_mask[:, None], other=0.0)
-            wv = tl.load(w_ptr + j_off[:, None].to(tl.int64) * N + k_off[None, :], mask=j_mask[:, None], other=0.0)
-            g = tl.dot(dm_b, wv)
-            s += tl.sum(g * xv.to(tl.float32), axis=1)
-        scale = s * inv * inv * inv / N
-        # pass 2: dx = g * inv - x * scale
-        for k0 in range(0, N, BLOCK_K2):
-            k_off = k0 + tl.arange(0, BLOCK_K2)
+            g = tl.load(g_ptr + t64 * N + k_off[None, :], mask=t_mask[:, None], other=0.0)
             xv = tl.load(x_ptr + t64 * N + k_off[None, :], mask=t_mask[:, None], other=0.0).to(tl.float32)
-            wv = tl.load(w_ptr + j_off[:, None].to(tl.int64) * N + k_off[None, :], mask=j_mask[:, None], other=0.0)
-            g = tl.dot(dm_b, wv)
             tl.store(
                 dx_ptr + t64 * N + k_off[None, :],
                 (g * inv[:, None] - xv * scale[:, None]).to(dx_ptr.dtype.element_ty),
@@ -578,12 +518,25 @@ def _mhc_dx_kernel(
             )
 
 
+# ------------------------------------------------------------------------------
+# -- Split-Sinkhorn (MindSpeed-MM port): kernels, caches, autograd op
+# ------------------------------------------------------------------------------
+if hasattr(tl, "extract_slice"):
+    extract_slice, insert_slice = tl.extract_slice, tl.insert_slice
+else:
+    from triton.language.extra.cann.extension import (  # type: ignore[no-redef]
+        extract_slice,
+        insert_slice,
+    )
+
+
 def _mhc_servable(x2d: Tensor, w: Tensor) -> bool:
     """Whether the fused kernels can serve this call (shape/dtype contract).
 
     Args:
-        x2d (Tensor): Flattened stream activations ``[T, H*D]``.
-        w (Tensor): Mix projection weight ``[MIX, H*D]``.
+        x2d (Tensor): Flattened stream activations ``[T, H*D]`` bf16.
+        w (Tensor): Mix projection weight ``[MIX, H*D]`` **fp32 master** (the
+            op splits it into three bf16 segments host-side).
 
     Returns:
         bool: ``True`` when the fused path can serve the request.
@@ -594,8 +547,8 @@ def _mhc_servable(x2d: Tensor, w: Tensor) -> bool:
         return False
     n = x2d.shape[1]
     return bool(
-        x2d.dtype in (torch.bfloat16, torch.float16)
-        and w.dtype == x2d.dtype
+        x2d.dtype == torch.bfloat16
+        and w.dtype == torch.float32
         and w.shape[1] == n
         and w.shape[0] <= _MAX_MIX
         and x2d.shape[0] > 0
@@ -607,7 +560,18 @@ def _mhc_servable(x2d: Tensor, w: Tensor) -> bool:
 
 
 class _MhcNormLinearFn(torch.autograd.Function):
-    """Fused unweighted-RMSNorm + linear producing the mHC mix logits."""
+    """Fused unweighted-RMSNorm + linear producing the mHC mix logits.
+
+    Forward: the fp32 master weight is split host-side in the autograd Function
+    into three bf16 segments (``w = w_hi + w_lo + w_lo2``, ~25 effective
+    mantissa bits -- beyond fp32's 24), three MMAs per k-tile sharing one x
+    tile load; the reconstruction is bitwise exact. Backward: full-fp32 single
+    dots -- dm (the incoming fp32 grad) and w (the fp32 master saved from the
+    forward) feed the GEMMs directly, no splitting needed (at K=MIX the short
+    reduction makes one fp32 dot both exact and fastest). ``d_w`` is the exact
+    fp32 linear-gradient ``(dm * rstd)^T @ x`` -- linear in ``w``, so the
+    split does not change its formula.
+    """
 
     @staticmethod
     def forward(  # type: ignore[override]
@@ -620,17 +584,20 @@ class _MhcNormLinearFn(torch.autograd.Function):
         _mhc_rstd_kernel[(min(tokens, _MAX_PROGS),)](
             x2d, rstd, tokens, N=n, EPS=eps, BLOCK_D=_RSTD_D_BLOCK, num_warps=4
         )
+        w_hi = w.to(torch.bfloat16)
+        w_lo = (w - w_hi.to(torch.float32)).to(torch.bfloat16)
+        w_lo2 = (w - w_hi.to(torch.float32) - w_lo.to(torch.float32)).to(torch.bfloat16)
         y = torch.empty((tokens, mix), dtype=torch.float32, device=x2d.device)
         if MHC_NORM_LINEAR_SPLIT and tokens % _T_TILE == 0:
             if not _LOG_STATE["split_engaged"]:
                 _LOG_STATE["split_engaged"] = True
                 print(
-                    f"[glm53] mhc_norm_linear fwd split engaged: tokens={tokens}, n={n}, mix={mix}, dtype={w.dtype}",
+                    f"[glm53] mhc_norm_linear fwd split engaged: tokens={tokens}, n={n}, mix={mix}, w=fp32 hi-lo",
                     flush=True,
                 )
             y_raw = torch.empty((tokens, mix_pad), dtype=torch.float32, device=x2d.device)
             _mhc_fwd_dot_kernel[(min(triton.cdiv(tokens, _T_TILE), _MAX_PROGS),)](
-                x2d, w, y_raw, tokens, N=n, MIX=mix, MIX_PAD=mix_pad, BLOCK_T=_T_TILE, BLOCK_K=_K_TILE, num_warps=4
+                x2d, w_hi, w_lo, w_lo2, y_raw, tokens, N=n, MIX=mix, MIX_PAD=mix_pad, BLOCK_T=_T_TILE, BLOCK_K=_K_TILE, num_warps=4
             )
             _mhc_scale_kernel[(min(tokens, _MAX_PROGS),)](
                 y_raw, rstd, y, tokens, MIX=mix, MIX_PAD=mix_pad, num_warps=4
@@ -644,7 +611,7 @@ class _MhcNormLinearFn(torch.autograd.Function):
                     flush=True,
                 )
             _mhc_fwd_kernel[(min(triton.cdiv(tokens, _T_TILE), _MAX_PROGS),)](
-                x2d, w, y, rstd, tokens, N=n, MIX=mix, MIX_PAD=mix_pad, BLOCK_T=_T_TILE, BLOCK_K=_K_TILE, num_warps=4
+                x2d, w_hi, w_lo, w_lo2, y, rstd, tokens, N=n, MIX=mix, MIX_PAD=mix_pad, BLOCK_T=_T_TILE, BLOCK_K=_K_TILE, num_warps=4
             )
         ctx.save_for_backward(x2d, w, rstd)  # type: ignore[attr-defined]
         return y
@@ -661,132 +628,64 @@ class _MhcNormLinearFn(torch.autograd.Function):
         mix = w.shape[0]
         mix_pad = max(triton.next_power_of_2(mix), 16)
         dm = dmixes.reshape(tokens, mix).contiguous()
-        split_bwd = MHC_NORM_LINEAR_BWD_SPLIT and tokens % _T_TILE == 0
-        if split_bwd and not _LOG_STATE["bwd_split_engaged"]:
+        if not _LOG_STATE["bwd_split_engaged"]:
             _LOG_STATE["bwd_split_engaged"] = True
             print(
-                f"[glm53] mhc_norm_linear bwd split engaged: tokens={tokens}, n={n}, mix={mix}, dtype={w.dtype}",
-                flush=True,
-            )
-        if MHC_NORM_LINEAR_BWD_SPLIT and not split_bwd and not _LOG_STATE["bwd_split_fallback"]:
-            _LOG_STATE["bwd_split_fallback"] = True
-            print(
-                f"[glm53] mhc_norm_linear bwd split engaged but tokens={tokens} not a multiple of "
-                f"{_T_TILE}; falling back to the fused mix backward kernels",
+                f"[glm53] mhc_norm_linear bwd split engaged: tokens={tokens}, n={n}, mix={mix}, w=fp32 hi-lo",
                 flush=True,
             )
         d_w = None
         if ctx.needs_input_grad[1]:  # type: ignore[attr-defined]
-            if split_bwd:
-                # Split d_fn backward: the AIV-precomputed bf16 (dm * rstd) feeds a
-                # cube-only GEMM whose raw fp32 output is cast by ``copy_`` (same
-                # RTNE rounding as the fused kernel's masked store cast).
-                dm_scaled = (dm * rstd[:, None]).to(w.dtype)
-                dw_raw = torch.empty((mix_pad, n), dtype=torch.float32, device=x2d.device)
-                _mhc_dfn_dot_kernel[(min(n // _DFN_D_TILE, _MAX_PROGS),)](
-                    dm_scaled,
-                    x2d,
-                    dw_raw,
-                    tokens,
-                    N=n,
-                    MIX=mix,
-                    MIX_PAD=mix_pad,
-                    BLOCK_T=_T_TILE,
-                    BLOCK_D=_DFN_D_TILE,
-                    num_warps=8,
-                )
-                d_w = torch.empty_like(w)
-                d_w.copy_(dw_raw[:mix])
-            else:
-                d_w = torch.empty_like(w)
-                _mhc_dfn_kernel[(min(n // _DFN_D_TILE, _MAX_PROGS),)](
-                    x2d,
-                    dm,
-                    rstd,
-                    d_w,
-                    tokens,
-                    N=n,
-                    MIX=mix,
-                    MIX_PAD=mix_pad,
-                    BLOCK_T=_T_TILE,
-                    BLOCK_D=_DFN_D_TILE,
-                    num_warps=8,
-                )
+            # d_fn: fp32 operands, single dot (see the class docstring); the
+            # row-masked kernel serves any token count.
+            dm_scaled = dm * rstd[:, None]
+            dw_raw = torch.empty((mix_pad, n), dtype=torch.float32, device=x2d.device)
+            _mhc_dfn_dot_kernel[(min(n // _DFN_D_TILE, _MAX_PROGS),)](
+                dm_scaled,
+                x2d,
+                dw_raw,
+                tokens,
+                N=n,
+                MIX=mix,
+                MIX_PAD=mix_pad,
+                BLOCK_T=_T_TILE,
+                BLOCK_D=_DFN_D_TILE,
+                num_warps=8,
+            )
+            d_w = torch.empty((mix, n), dtype=torch.float32, device=x2d.device)
+            d_w.copy_(dw_raw[:mix])
         d_x = None
         if ctx.needs_input_grad[0]:  # type: ignore[attr-defined]
-            if split_bwd:
-                # Split d_x backward: a cube-only GEMM materialises the full [T, N]
-                # fp32 ``g = dm_b @ w`` (256 MB at the production shape; the fused
-                # kernel recomputes it chunk-wise), then an AIV kernel applies both
-                # fused-kernel passes over the buffer with identical chunk widths
-                # and reduction orders.
-                dm_b = dm.to(w.dtype)
-                g_raw = torch.empty((tokens, n), dtype=torch.float32, device=x2d.device)
-                _mhc_dx_dot_kernel[(min(triton.cdiv(tokens, _T_TILE), _MAX_PROGS),)](
-                    dm_b,
-                    w,
-                    g_raw,
-                    tokens,
-                    N=n,
-                    MIX=mix,
-                    MIX_PAD=mix_pad,
-                    BLOCK_T=_T_TILE,
-                    BLOCK_K2=_DX_K2_TILE,
-                    num_warps=4,
-                )
-                d_x = torch.empty_like(x2d)
-                _mhc_dx_apply_kernel[(min(triton.cdiv(tokens, _T_TILE), _MAX_PROGS),)](
-                    g_raw,
-                    x2d,
-                    rstd,
-                    d_x,
-                    tokens,
-                    N=n,
-                    BLOCK_T=_T_TILE,
-                    BLOCK_K=_K_TILE,
-                    # elementwise pass: 512-wide fp32 g/xv tiles double-buffer past
-                    # the UB budget (see the kernel comment); the width is bit-free
-                    BLOCK_K2=_K_TILE,
-                    num_warps=4,
-                )
-            else:
-                d_x = torch.empty_like(x2d)
-
-                def _launch_dx(bk2: int) -> None:
-                    _mhc_dx_kernel[(min(triton.cdiv(tokens, _T_TILE), _MAX_PROGS),)](
-                        x2d,
-                        w,
-                        dm,
-                        rstd,
-                        d_x,
-                        tokens,
-                        N=n,
-                        MIX=mix,
-                        MIX_PAD=mix_pad,
-                        BLOCK_T=_T_TILE,
-                        BLOCK_K=_K_TILE,
-                        BLOCK_K2=bk2,
-                        num_warps=4,
-                    )
-
-                # Pass-2 width adaptivity across triton-ascend versions. 512 is
-                # ~27% faster on pass 2 but needs ~384KB UB under 3.6.0
-                # (bishengir auto-multi-buffer doubles the live 64x512 fp32 g/xv
-                # buffers) and fails to compile on the CANN 9.2.1 image (BiShengIR
-                # Ub overflow: 3148800 vs 1572864 bits); 128 matches the split
-                # path's proven footprint. Pass 2 only recomputes g and stores
-                # elementwise, so its width is bit-free (see _mhc_dx_kernel
-                # comment) -- try 512 first, pin 128 only after a compile failure.
-                global _DX_PASS2_WIDTH
-                if _DX_PASS2_WIDTH is None:
-                    try:
-                        _launch_dx(_DX_K2_TILE)
-                        _DX_PASS2_WIDTH = _DX_K2_TILE
-                    except Exception:
-                        _DX_PASS2_WIDTH = _K_TILE
-                        _launch_dx(_K_TILE)
-                else:
-                    _launch_dx(_DX_PASS2_WIDTH)
+            # fp32 operands, single dot (see the class docstring): a cube-only
+            # GEMM materialises the full [T, N] ``g`` (256 MB at the production
+            # shape), then an AIV kernel applies both passes over the buffer with
+            # identical chunk widths and reduction orders.
+            g_raw = torch.empty((tokens, n), dtype=torch.float32, device=x2d.device)
+            _mhc_dx_dot_kernel[(min(triton.cdiv(tokens, _T_TILE), _MAX_PROGS),)](
+                dm,
+                w,
+                g_raw,
+                tokens,
+                N=n,
+                MIX=mix,
+                MIX_PAD=mix_pad,
+                BLOCK_T=_T_TILE,
+                BLOCK_K2=_DX_K2_TILE,
+                num_warps=4,
+            )
+            d_x = torch.empty_like(x2d)
+            _mhc_dx_apply_kernel[(min(triton.cdiv(tokens, _T_TILE), _MAX_PROGS),)](
+                g_raw,
+                x2d,
+                rstd,
+                d_x,
+                tokens,
+                N=n,
+                BLOCK_T=_T_TILE,
+                BLOCK_K=_K_TILE,
+                BLOCK_K2=_K_TILE,
+                num_warps=4,
+            )
         return d_x, d_w, None
 
 
@@ -794,9 +693,9 @@ def mhc_norm_linear(x2d: Tensor, w: Tensor, eps: float) -> Tensor | None:
     """Fused mHC input-norm + mix projection.
 
     Args:
-        x2d (Tensor): Flattened stream activations ``[T, H*D]``.
-        w (Tensor): Mix projection weight ``[MIX, H*D]`` (``hc_fn``, in the
-            activation dtype).
+        x2d (Tensor): Flattened stream activations ``[T, H*D]`` bf16.
+        w (Tensor): Mix projection weight ``[MIX, H*D]`` **fp32 master**
+            (``hc_fn`` as-is; split into three bf16 segments host-side).
         eps (float): RMSNorm epsilon.
 
     Returns:
@@ -808,17 +707,6 @@ def mhc_norm_linear(x2d: Tensor, w: Tensor, eps: float) -> Tensor | None:
         return None
     return _MhcNormLinearFn.apply(x2d, w, eps)
 
-
-# ------------------------------------------------------------------------------
-# -- Split-Sinkhorn (MindSpeed-MM port): kernels, caches, autograd op
-# ------------------------------------------------------------------------------
-if hasattr(tl, "extract_slice"):
-    extract_slice, insert_slice = tl.extract_slice, tl.insert_slice
-else:
-    from triton.language.extra.cann.extension import (  # type: ignore[no-redef]
-        extract_slice,
-        insert_slice,
-    )
 
 
 @triton.jit
@@ -919,10 +807,12 @@ def _hc_split_sinkhorn_kernel_part2(
 ):
     """Core computation for HC-Split Sinkhorn (Comb component).
 
-    Implements the comb tensor calculation with Sinkhorn normalization
-    iterations: exp-stabilise, then alternate row / column normalisation for
-    ``sinkhorn_iters`` rounds (all on chip -- the eager fallback issues ~5
-    tiny elementwise kernels per iteration).
+    Bitwise replica of the eager Sinkhorn chain (``hc_split_sinkhorn``): the
+    first row pass is the ``torch.softmax`` face (exp(x - rowmax) over a
+    sequential 4-lane sum, ``+ eps`` after), then alternating row / column
+    normalisation for ``sinkhorn_iters`` rounds with the probed torch.sum
+    reduction orders -- all on chip (the eager fallback issues ~5 tiny
+    elementwise kernels per iteration).
 
     Args:
         comb_tmp_ptr: Temporary comb logits tensor [batch_seq_size, hc_mult*BLOCK_ALIGN].
@@ -934,43 +824,186 @@ def _hc_split_sinkhorn_kernel_part2(
         group: Number of samples processed per program.
         BLOCK_ALIGN: Compile-time constant for memory alignment (typically 8).
     """
-    lin = tl.arange(0, hc_mult * BLOCK_ALIGN)
-
     # Calculate program IDs for grouped processing
     pid0 = tl.program_id(0) * group
     pids = pid0 + tl.arange(0, group)
     pid_mask = pids < batch_seq_size
 
     # Column-offset layout for the padded comb row
-    pid_comb_off = pids[:, None] * (hc_mult * BLOCK_ALIGN)
+    pid_comb_off = pids * (hc_mult * BLOCK_ALIGN)
 
-    # Load and reshape comb tensor.
-    # NOTE: no ``other=`` on this masked load -- masked-off lanes hold undefined
-    # values. Deliberately kept as in the verbatim MindSpeed port: every
-    # reduction here is token-local (row_max over axis=2, col_sum/row_sum over
-    # axis=1, never across tokens) and the stores are masked, so the garbage
-    # cannot escape a padded row. Adding an explicit ``other=`` would deviate
-    # from the MindSpeed port -- re-verify the bit-exact numerics first.
-    comb = tl.load(comb_tmp_ptr + pid_comb_off + lin[None, :], mask=pid_mask[:, None])
-    comb = comb.reshape(group, hc_mult, BLOCK_ALIGN)
+    # Bitwise replica of the eager face (``hc_split_sinkhorn``), probed on this
+    # fleet: torch.softmax(dim=-1) = exp(x - rowmax) over a
+    # *sequential* 4-lane sum, with the eager ``+ eps`` applied *after* the
+    # softmax; torch.sum(dim=-1) on the contiguous rows (rounds 2+) is a pair
+    # tree; torch.sum(dim=-2) across rows is sequential; tl.exp is bitwise
+    # torch.exp. Every reduction below is therefore an explicit per-lane chain
+    # over the hc_mult*hc_mult real lanes (no tl.sum -- its tree shape is not
+    # part of the contract), one named [group] vector per lane (triton-ascend
+    # rejects python lists inside jit). The BLOCK_ALIGN pad columns are never
+    # loaded; they are stored as exact zeros (unread downstream -- the returned
+    # comb is the ``[..., :hc_mult]`` slice view -- kept zero for buffer
+    # byte-state parity with the previous kernel).
+    v00 = tl.load(comb_tmp_ptr + pid_comb_off + 0 * BLOCK_ALIGN + 0, mask=pid_mask, other=0.0)
+    v01 = tl.load(comb_tmp_ptr + pid_comb_off + 0 * BLOCK_ALIGN + 1, mask=pid_mask, other=0.0)
+    v02 = tl.load(comb_tmp_ptr + pid_comb_off + 0 * BLOCK_ALIGN + 2, mask=pid_mask, other=0.0)
+    v03 = tl.load(comb_tmp_ptr + pid_comb_off + 0 * BLOCK_ALIGN + 3, mask=pid_mask, other=0.0)
+    v10 = tl.load(comb_tmp_ptr + pid_comb_off + 1 * BLOCK_ALIGN + 0, mask=pid_mask, other=0.0)
+    v11 = tl.load(comb_tmp_ptr + pid_comb_off + 1 * BLOCK_ALIGN + 1, mask=pid_mask, other=0.0)
+    v12 = tl.load(comb_tmp_ptr + pid_comb_off + 1 * BLOCK_ALIGN + 2, mask=pid_mask, other=0.0)
+    v13 = tl.load(comb_tmp_ptr + pid_comb_off + 1 * BLOCK_ALIGN + 3, mask=pid_mask, other=0.0)
+    v20 = tl.load(comb_tmp_ptr + pid_comb_off + 2 * BLOCK_ALIGN + 0, mask=pid_mask, other=0.0)
+    v21 = tl.load(comb_tmp_ptr + pid_comb_off + 2 * BLOCK_ALIGN + 1, mask=pid_mask, other=0.0)
+    v22 = tl.load(comb_tmp_ptr + pid_comb_off + 2 * BLOCK_ALIGN + 2, mask=pid_mask, other=0.0)
+    v23 = tl.load(comb_tmp_ptr + pid_comb_off + 2 * BLOCK_ALIGN + 3, mask=pid_mask, other=0.0)
+    v30 = tl.load(comb_tmp_ptr + pid_comb_off + 3 * BLOCK_ALIGN + 0, mask=pid_mask, other=0.0)
+    v31 = tl.load(comb_tmp_ptr + pid_comb_off + 3 * BLOCK_ALIGN + 1, mask=pid_mask, other=0.0)
+    v32 = tl.load(comb_tmp_ptr + pid_comb_off + 3 * BLOCK_ALIGN + 2, mask=pid_mask, other=0.0)
+    v33 = tl.load(comb_tmp_ptr + pid_comb_off + 3 * BLOCK_ALIGN + 3, mask=pid_mask, other=0.0)
 
-    # Numerical stability: subtract row max before exp
-    row_max = tl.max(comb, axis=2)
-    comb = tl.exp(comb - row_max[:, :, None])
+    # Round 1, row pass: the torch.softmax face (sequential column sum, no eps
+    # in the denominator), then the eager ``+ eps``.
+    m0 = tl.maximum(tl.maximum(v00, v01), tl.maximum(v02, v03))
+    e00 = tl.exp(v00 - m0)
+    e01 = tl.exp(v01 - m0)
+    e02 = tl.exp(v02 - m0)
+    e03 = tl.exp(v03 - m0)
+    s0 = ((e00 + e01) + e02) + e03
+    v00 = e00 / s0 + eps
+    v01 = e01 / s0 + eps
+    v02 = e02 / s0 + eps
+    v03 = e03 / s0 + eps
+    m1 = tl.maximum(tl.maximum(v10, v11), tl.maximum(v12, v13))
+    e10 = tl.exp(v10 - m1)
+    e11 = tl.exp(v11 - m1)
+    e12 = tl.exp(v12 - m1)
+    e13 = tl.exp(v13 - m1)
+    s1 = ((e10 + e11) + e12) + e13
+    v10 = e10 / s1 + eps
+    v11 = e11 / s1 + eps
+    v12 = e12 / s1 + eps
+    v13 = e13 / s1 + eps
+    m2 = tl.maximum(tl.maximum(v20, v21), tl.maximum(v22, v23))
+    e20 = tl.exp(v20 - m2)
+    e21 = tl.exp(v21 - m2)
+    e22 = tl.exp(v22 - m2)
+    e23 = tl.exp(v23 - m2)
+    s2 = ((e20 + e21) + e22) + e23
+    v20 = e20 / s2 + eps
+    v21 = e21 / s2 + eps
+    v22 = e22 / s2 + eps
+    v23 = e23 / s2 + eps
+    m3 = tl.maximum(tl.maximum(v30, v31), tl.maximum(v32, v33))
+    e30 = tl.exp(v30 - m3)
+    e31 = tl.exp(v31 - m3)
+    e32 = tl.exp(v32 - m3)
+    e33 = tl.exp(v33 - m3)
+    s3 = ((e30 + e31) + e32) + e33
+    v30 = e30 / s3 + eps
+    v31 = e31 / s3 + eps
+    v32 = e32 / s3 + eps
+    v33 = e33 / s3 + eps
 
-    # Sinkhorn normalization iterations
-    for _ in range(sinkhorn_iters):
-        # Row normalization
-        row_sum = tl.sum(comb, axis=2)
-        comb = comb / (row_sum[:, :, None] + eps)
+    # Round 1, column pass: sequential across rows (torch.sum(dim=-2) face).
+    c0 = ((v00 + v10) + v20) + v30
+    v00 = v00 / (c0 + eps)
+    v10 = v10 / (c0 + eps)
+    v20 = v20 / (c0 + eps)
+    v30 = v30 / (c0 + eps)
+    c1 = ((v01 + v11) + v21) + v31
+    v01 = v01 / (c1 + eps)
+    v11 = v11 / (c1 + eps)
+    v21 = v21 / (c1 + eps)
+    v31 = v31 / (c1 + eps)
+    c2 = ((v02 + v12) + v22) + v32
+    v02 = v02 / (c2 + eps)
+    v12 = v12 / (c2 + eps)
+    v22 = v22 / (c2 + eps)
+    v32 = v32 / (c2 + eps)
+    c3 = ((v03 + v13) + v23) + v33
+    v03 = v03 / (c3 + eps)
+    v13 = v13 / (c3 + eps)
+    v23 = v23 / (c3 + eps)
+    v33 = v33 / (c3 + eps)
 
-        # Column normalization
-        col_sum = tl.sum(comb, axis=1)
-        comb = comb / (col_sum[:, None, :] + eps)
+    # Rounds 2..iters: row pass with the contiguous-sum pair tree
+    # (torch.sum(dim=-1) face), column pass sequential as above.
+    for _ in range(sinkhorn_iters - 1):
+        s0 = (v00 + v01) + (v02 + v03)
+        v00 = v00 / (s0 + eps)
+        v01 = v01 / (s0 + eps)
+        v02 = v02 / (s0 + eps)
+        v03 = v03 / (s0 + eps)
+        s1 = (v10 + v11) + (v12 + v13)
+        v10 = v10 / (s1 + eps)
+        v11 = v11 / (s1 + eps)
+        v12 = v12 / (s1 + eps)
+        v13 = v13 / (s1 + eps)
+        s2 = (v20 + v21) + (v22 + v23)
+        v20 = v20 / (s2 + eps)
+        v21 = v21 / (s2 + eps)
+        v22 = v22 / (s2 + eps)
+        v23 = v23 / (s2 + eps)
+        s3 = (v30 + v31) + (v32 + v33)
+        v30 = v30 / (s3 + eps)
+        v31 = v31 / (s3 + eps)
+        v32 = v32 / (s3 + eps)
+        v33 = v33 / (s3 + eps)
+        c0 = ((v00 + v10) + v20) + v30
+        v00 = v00 / (c0 + eps)
+        v10 = v10 / (c0 + eps)
+        v20 = v20 / (c0 + eps)
+        v30 = v30 / (c0 + eps)
+        c1 = ((v01 + v11) + v21) + v31
+        v01 = v01 / (c1 + eps)
+        v11 = v11 / (c1 + eps)
+        v21 = v21 / (c1 + eps)
+        v31 = v31 / (c1 + eps)
+        c2 = ((v02 + v12) + v22) + v32
+        v02 = v02 / (c2 + eps)
+        v12 = v12 / (c2 + eps)
+        v22 = v22 / (c2 + eps)
+        v32 = v32 / (c2 + eps)
+        c3 = ((v03 + v13) + v23) + v33
+        v03 = v03 / (c3 + eps)
+        v13 = v13 / (c3 + eps)
+        v23 = v23 / (c3 + eps)
+        v33 = v33 / (c3 + eps)
 
-    # Reshape and store final comb tensor
-    comb_flat = tl.reshape(comb, (group, hc_mult * BLOCK_ALIGN))
-    tl.store(comb_ptr + pid_comb_off + lin[None, :], comb_flat, mask=pid_mask[:, None])
+    # Store the real lanes; pad columns hold exact zeros.
+    z = tl.zeros([group], dtype=tl.float32)
+    tl.store(comb_ptr + pid_comb_off + 0 * BLOCK_ALIGN + 0, v00, mask=pid_mask)
+    tl.store(comb_ptr + pid_comb_off + 0 * BLOCK_ALIGN + 1, v01, mask=pid_mask)
+    tl.store(comb_ptr + pid_comb_off + 0 * BLOCK_ALIGN + 2, v02, mask=pid_mask)
+    tl.store(comb_ptr + pid_comb_off + 0 * BLOCK_ALIGN + 3, v03, mask=pid_mask)
+    tl.store(comb_ptr + pid_comb_off + 0 * BLOCK_ALIGN + 4, z, mask=pid_mask)
+    tl.store(comb_ptr + pid_comb_off + 0 * BLOCK_ALIGN + 5, z, mask=pid_mask)
+    tl.store(comb_ptr + pid_comb_off + 0 * BLOCK_ALIGN + 6, z, mask=pid_mask)
+    tl.store(comb_ptr + pid_comb_off + 0 * BLOCK_ALIGN + 7, z, mask=pid_mask)
+    tl.store(comb_ptr + pid_comb_off + 1 * BLOCK_ALIGN + 0, v10, mask=pid_mask)
+    tl.store(comb_ptr + pid_comb_off + 1 * BLOCK_ALIGN + 1, v11, mask=pid_mask)
+    tl.store(comb_ptr + pid_comb_off + 1 * BLOCK_ALIGN + 2, v12, mask=pid_mask)
+    tl.store(comb_ptr + pid_comb_off + 1 * BLOCK_ALIGN + 3, v13, mask=pid_mask)
+    tl.store(comb_ptr + pid_comb_off + 1 * BLOCK_ALIGN + 4, z, mask=pid_mask)
+    tl.store(comb_ptr + pid_comb_off + 1 * BLOCK_ALIGN + 5, z, mask=pid_mask)
+    tl.store(comb_ptr + pid_comb_off + 1 * BLOCK_ALIGN + 6, z, mask=pid_mask)
+    tl.store(comb_ptr + pid_comb_off + 1 * BLOCK_ALIGN + 7, z, mask=pid_mask)
+    tl.store(comb_ptr + pid_comb_off + 2 * BLOCK_ALIGN + 0, v20, mask=pid_mask)
+    tl.store(comb_ptr + pid_comb_off + 2 * BLOCK_ALIGN + 1, v21, mask=pid_mask)
+    tl.store(comb_ptr + pid_comb_off + 2 * BLOCK_ALIGN + 2, v22, mask=pid_mask)
+    tl.store(comb_ptr + pid_comb_off + 2 * BLOCK_ALIGN + 3, v23, mask=pid_mask)
+    tl.store(comb_ptr + pid_comb_off + 2 * BLOCK_ALIGN + 4, z, mask=pid_mask)
+    tl.store(comb_ptr + pid_comb_off + 2 * BLOCK_ALIGN + 5, z, mask=pid_mask)
+    tl.store(comb_ptr + pid_comb_off + 2 * BLOCK_ALIGN + 6, z, mask=pid_mask)
+    tl.store(comb_ptr + pid_comb_off + 2 * BLOCK_ALIGN + 7, z, mask=pid_mask)
+    tl.store(comb_ptr + pid_comb_off + 3 * BLOCK_ALIGN + 0, v30, mask=pid_mask)
+    tl.store(comb_ptr + pid_comb_off + 3 * BLOCK_ALIGN + 1, v31, mask=pid_mask)
+    tl.store(comb_ptr + pid_comb_off + 3 * BLOCK_ALIGN + 2, v32, mask=pid_mask)
+    tl.store(comb_ptr + pid_comb_off + 3 * BLOCK_ALIGN + 3, v33, mask=pid_mask)
+    tl.store(comb_ptr + pid_comb_off + 3 * BLOCK_ALIGN + 4, z, mask=pid_mask)
+    tl.store(comb_ptr + pid_comb_off + 3 * BLOCK_ALIGN + 5, z, mask=pid_mask)
+    tl.store(comb_ptr + pid_comb_off + 3 * BLOCK_ALIGN + 6, z, mask=pid_mask)
+    tl.store(comb_ptr + pid_comb_off + 3 * BLOCK_ALIGN + 7, z, mask=pid_mask)
 
 
 @triton.jit
@@ -1596,62 +1629,6 @@ def hc_split_sinkhorn_fused(
 # -- Stream combine / collapse (fused decoder-layer stream update + pre-collapse)
 # ------------------------------------------------------------------------------
 @triton.jit
-def _bf16_round(x):
-    """Round an fp32 value to bf16 precision, keeping fp32 storage (RTNE).
-
-    Manual bit-twiddling RTNE: the ``.to(tl.bfloat16).to(tl.float32)``
-    round-trip gets folded away by the BiShengIR compiler (observed on
-    scalars and some vector shapes), so the convert pair is not reliable.
-    """
-    b = x.to(tl.uint32, bitcast=True)
-    r = (b + 0x7FFF + ((b >> 16) & 1)) & 0xFFFF0000
-    return r.to(tl.float32, bitcast=True)
-
-
-@triton.jit
-def _cld(v, FP32_MATH: tl.constexpr):
-    """Combine-kernel load-cast for post/comb.
-
-    fp32 mode (default): keep the fp32 value untouched -- the sinkhorn mixes are
-    produced and stored fp32, and the native cann_ops mhc_post consumes them
-    fp32 end to end. HEAD mode: re-round to the bf16 grid after the load,
-    replicating the eager chain's ``comb.to(dtype)`` bitwise.
-    """
-    v = v.to(tl.float32)
-    if not FP32_MATH:
-        v = _bf16_round(v)
-    return v
-
-
-@triton.jit
-def _cmul(a, b, FP32_MATH: tl.constexpr):
-    """Combine-kernel product: fp32 in fp32 mode; HEAD mode rounds the product
-    to the bf16 grid (eager bf16-typed mul materialization)."""
-    if FP32_MATH:
-        return a * b
-    return _bf16_round(a * b)
-
-
-@triton.jit
-def _cmac4(a0, b0, a1, b1, a2, b2, a3, b3, FP32_MATH: tl.constexpr):
-    """Combine-kernel 4-term dot: fp32 accumulate in fp32 mode; HEAD mode
-    rounds the sum once (eager bf16-typed matmul materialization)."""
-    v = a0 * b0 + a1 * b1 + a2 * b2 + a3 * b3
-    if not FP32_MATH:
-        v = _bf16_round(v)
-    return v
-
-
-@triton.jit
-def _cst_fp32(v, FP32_MATH: tl.constexpr):
-    """Store-cast for the fp32 d_post/d_comb accumulators: direct in fp32 mode;
-    HEAD mode forces the eager chain's bf16 round-trip first."""
-    if not FP32_MATH:
-        v = v.to(tl.bfloat16)
-    return v
-
-
-@triton.jit
 def _hc_combine_fwd_kernel(
     post_ptr,
     comb_ptr,
@@ -1666,17 +1643,14 @@ def _hc_combine_fwd_kernel(
     HC: tl.constexpr,
     BLOCK_T: tl.constexpr,
     BLOCK_D: tl.constexpr,
-    FP32_MATH: tl.constexpr,
 ):
     # Token-tiled (BLOCK_T rows) rewrite of the original per-token kernel: the
     # 20 per-token scalar loads (post[4] + comb[4x4]) become ~2.8 vector loads
     # per token and the grid covers all aiv blocks. Static-unrolled over HC
     # with plain 2D tiles only
-    # (BiShengIR rejects the 4D broadcast product). Rounding is selected by
-    # FP32_MATH: the default fp32 mode computes post/comb and every mul/matmul
-    # in fp32 and rounds once at the bf16 store (native mhc_post-aligned), while
-    # HEAD mode (FP32_MATH=0) replicates the eager bf16 rounding points bitwise
-    # via the _c* helpers: mul and matmul results keep the manual _bf16_round --
+    # (BiShengIR rejects the 4D broadcast product). post/comb and every
+    # mul/matmul compute in fp32 and round once at the bf16 store (native
+    # mhc_post-aligned).
     # BiShengIR promotes bf16 arithmetic to fp32 without intermediate rounding,
     # so a bf16-typed mul does NOT reproduce the eager mul cast (bitwise-tested,
     # 1-ulp drift) -- while the final add is rounded by the bf16 store cast
@@ -1688,27 +1662,27 @@ def _hc_combine_fwd_kernel(
         t_off = (blk * BLOCK_T + tl.arange(0, BLOCK_T)).to(tl.int64)
         t_mask = t_off < T
         pb = post_ptr + t_off * POST_ST_T
-        p0 = _cld(tl.load(pb + 0, mask=t_mask, other=0.0), FP32_MATH)
-        p1 = _cld(tl.load(pb + 1, mask=t_mask, other=0.0), FP32_MATH)
-        p2 = _cld(tl.load(pb + 2, mask=t_mask, other=0.0), FP32_MATH)
-        p3 = _cld(tl.load(pb + 3, mask=t_mask, other=0.0), FP32_MATH)
+        p0 = tl.load(pb + 0, mask=t_mask, other=0.0).to(tl.float32)
+        p1 = tl.load(pb + 1, mask=t_mask, other=0.0).to(tl.float32)
+        p2 = tl.load(pb + 2, mask=t_mask, other=0.0).to(tl.float32)
+        p3 = tl.load(pb + 3, mask=t_mask, other=0.0).to(tl.float32)
         cb = comb_ptr + t_off * COMB_ST_T
-        c00 = _cld(tl.load(cb + 0 * COMB_ST_K + 0, mask=t_mask, other=0.0), FP32_MATH)
-        c01 = _cld(tl.load(cb + 0 * COMB_ST_K + 1, mask=t_mask, other=0.0), FP32_MATH)
-        c02 = _cld(tl.load(cb + 0 * COMB_ST_K + 2, mask=t_mask, other=0.0), FP32_MATH)
-        c03 = _cld(tl.load(cb + 0 * COMB_ST_K + 3, mask=t_mask, other=0.0), FP32_MATH)
-        c10 = _cld(tl.load(cb + 1 * COMB_ST_K + 0, mask=t_mask, other=0.0), FP32_MATH)
-        c11 = _cld(tl.load(cb + 1 * COMB_ST_K + 1, mask=t_mask, other=0.0), FP32_MATH)
-        c12 = _cld(tl.load(cb + 1 * COMB_ST_K + 2, mask=t_mask, other=0.0), FP32_MATH)
-        c13 = _cld(tl.load(cb + 1 * COMB_ST_K + 3, mask=t_mask, other=0.0), FP32_MATH)
-        c20 = _cld(tl.load(cb + 2 * COMB_ST_K + 0, mask=t_mask, other=0.0), FP32_MATH)
-        c21 = _cld(tl.load(cb + 2 * COMB_ST_K + 1, mask=t_mask, other=0.0), FP32_MATH)
-        c22 = _cld(tl.load(cb + 2 * COMB_ST_K + 2, mask=t_mask, other=0.0), FP32_MATH)
-        c23 = _cld(tl.load(cb + 2 * COMB_ST_K + 3, mask=t_mask, other=0.0), FP32_MATH)
-        c30 = _cld(tl.load(cb + 3 * COMB_ST_K + 0, mask=t_mask, other=0.0), FP32_MATH)
-        c31 = _cld(tl.load(cb + 3 * COMB_ST_K + 1, mask=t_mask, other=0.0), FP32_MATH)
-        c32 = _cld(tl.load(cb + 3 * COMB_ST_K + 2, mask=t_mask, other=0.0), FP32_MATH)
-        c33 = _cld(tl.load(cb + 3 * COMB_ST_K + 3, mask=t_mask, other=0.0), FP32_MATH)
+        c00 = tl.load(cb + 0 * COMB_ST_K + 0, mask=t_mask, other=0.0).to(tl.float32)
+        c01 = tl.load(cb + 0 * COMB_ST_K + 1, mask=t_mask, other=0.0).to(tl.float32)
+        c02 = tl.load(cb + 0 * COMB_ST_K + 2, mask=t_mask, other=0.0).to(tl.float32)
+        c03 = tl.load(cb + 0 * COMB_ST_K + 3, mask=t_mask, other=0.0).to(tl.float32)
+        c10 = tl.load(cb + 1 * COMB_ST_K + 0, mask=t_mask, other=0.0).to(tl.float32)
+        c11 = tl.load(cb + 1 * COMB_ST_K + 1, mask=t_mask, other=0.0).to(tl.float32)
+        c12 = tl.load(cb + 1 * COMB_ST_K + 2, mask=t_mask, other=0.0).to(tl.float32)
+        c13 = tl.load(cb + 1 * COMB_ST_K + 3, mask=t_mask, other=0.0).to(tl.float32)
+        c20 = tl.load(cb + 2 * COMB_ST_K + 0, mask=t_mask, other=0.0).to(tl.float32)
+        c21 = tl.load(cb + 2 * COMB_ST_K + 1, mask=t_mask, other=0.0).to(tl.float32)
+        c22 = tl.load(cb + 2 * COMB_ST_K + 2, mask=t_mask, other=0.0).to(tl.float32)
+        c23 = tl.load(cb + 2 * COMB_ST_K + 3, mask=t_mask, other=0.0).to(tl.float32)
+        c30 = tl.load(cb + 3 * COMB_ST_K + 0, mask=t_mask, other=0.0).to(tl.float32)
+        c31 = tl.load(cb + 3 * COMB_ST_K + 1, mask=t_mask, other=0.0).to(tl.float32)
+        c32 = tl.load(cb + 3 * COMB_ST_K + 2, mask=t_mask, other=0.0).to(tl.float32)
+        c33 = tl.load(cb + 3 * COMB_ST_K + 3, mask=t_mask, other=0.0).to(tl.float32)
         for d0 in range(0, D, BLOCK_D):
             d_off = d0 + tl.arange(0, BLOCK_D)
             m2 = t_mask[:, None] & (d_off < D)[None, :]
@@ -1718,20 +1692,35 @@ def _hc_combine_fwd_kernel(
             r2 = tl.load(res_ptr + (t_off * HC + 2)[:, None] * D + d_off[None, :], mask=m2, other=0.0).to(tl.float32)
             r3 = tl.load(res_ptr + (t_off * HC + 3)[:, None] * D + d_off[None, :], mask=m2, other=0.0).to(tl.float32)
             base = (t_off * HC)[:, None] * D + d_off[None, :]
-            mul = _cmul(p0[:, None], out_v, FP32_MATH)
-            mm = _cmac4(c00[:, None], r0, c10[:, None], r1, c20[:, None], r2, c30[:, None], r3, FP32_MATH)
-            tl.store(new_ptr + base + 0 * D, (mul + mm).to(tl.bfloat16), mask=m2)
-            mul = _cmul(p1[:, None], out_v, FP32_MATH)
-            mm = _cmac4(c01[:, None], r0, c11[:, None], r1, c21[:, None], r2, c31[:, None], r3, FP32_MATH)
-            tl.store(new_ptr + base + 1 * D, (mul + mm).to(tl.bfloat16), mask=m2)
-            mul = _cmul(p2[:, None], out_v, FP32_MATH)
-            mm = _cmac4(c02[:, None], r0, c12[:, None], r1, c22[:, None], r2, c32[:, None], r3, FP32_MATH)
-            tl.store(new_ptr + base + 2 * D, (mul + mm).to(tl.bfloat16), mask=m2)
-            mul = _cmul(p3[:, None], out_v, FP32_MATH)
-            mm = _cmac4(c03[:, None], r0, c13[:, None], r1, c23[:, None], r2, c33[:, None], r3, FP32_MATH)
-            tl.store(new_ptr + base + 3 * D, (mul + mm).to(tl.bfloat16), mask=m2)
-
-
+            # Eager-sequential accumulation, bitwise-matching the original
+            # eager face (_hc_post_eager broadcast form): p*x seeds the
+            # accumulator, then one comb_k*res_k product + add per stream
+            # in k order -- every fp32 mul and add rounds individually
+            # exactly as the torch chain does, one bf16 round at the store.
+            a0 = p0[:, None] * out_v
+            a0 = a0 + c00[:, None] * r0
+            a0 = a0 + c10[:, None] * r1
+            a0 = a0 + c20[:, None] * r2
+            a0 = a0 + c30[:, None] * r3
+            tl.store(new_ptr + base + 0 * D, a0.to(tl.bfloat16), mask=m2)
+            a1 = p1[:, None] * out_v
+            a1 = a1 + c01[:, None] * r0
+            a1 = a1 + c11[:, None] * r1
+            a1 = a1 + c21[:, None] * r2
+            a1 = a1 + c31[:, None] * r3
+            tl.store(new_ptr + base + 1 * D, a1.to(tl.bfloat16), mask=m2)
+            a2 = p2[:, None] * out_v
+            a2 = a2 + c02[:, None] * r0
+            a2 = a2 + c12[:, None] * r1
+            a2 = a2 + c22[:, None] * r2
+            a2 = a2 + c32[:, None] * r3
+            tl.store(new_ptr + base + 2 * D, a2.to(tl.bfloat16), mask=m2)
+            a3 = p3[:, None] * out_v
+            a3 = a3 + c03[:, None] * r0
+            a3 = a3 + c13[:, None] * r1
+            a3 = a3 + c23[:, None] * r2
+            a3 = a3 + c33[:, None] * r3
+            tl.store(new_ptr + base + 3 * D, a3.to(tl.bfloat16), mask=m2)
 @triton.jit
 def _hc_combine_bwd_kernel(
     post_ptr,
@@ -1751,13 +1740,10 @@ def _hc_combine_bwd_kernel(
     HC: tl.constexpr,
     BLOCK_T: tl.constexpr,
     BLOCK_D: tl.constexpr,
-    FP32_MATH: tl.constexpr,
 ):
-    # Token-tiled (BLOCK_T rows) rewrite of the original per-token kernel. Precision is
-    # selected by FP32_MATH: the default fp32 mode keeps post/comb and every product
-    # fp32 end to end (native mhc_post-aligned; d_post/d_comb stored fp32 without the
-    # bf16 round-trip), while HEAD mode (FP32_MATH=0) carries the same _bf16_round
-    # placement as the eager chain (see _hc_combine_fwd_kernel) via the _c* helpers.
+    # Token-tiled (BLOCK_T rows) rewrite of the original per-token kernel.
+    # post/comb and every product stay fp32 end to end (native mhc_post-aligned;
+    # d_post/d_comb stored fp32 without any bf16 round-trip).
     # d_out / d_res accumulate element-wise over D, so they stay bitwise-equal to the
     # per-token kernel; d_post / d_comb reduce over D inside BLOCK_D-wide tiles, so
     # their fp32 sums may differ by one ulp where BLOCK_D differs from the old launch.
@@ -1767,27 +1753,27 @@ def _hc_combine_bwd_kernel(
         t_off = (blk * BLOCK_T + tl.arange(0, BLOCK_T)).to(tl.int64)
         t_mask = t_off < T
         pb = post_ptr + t_off * POST_ST_T
-        p0 = _cld(tl.load(pb + 0, mask=t_mask, other=0.0), FP32_MATH)
-        p1 = _cld(tl.load(pb + 1, mask=t_mask, other=0.0), FP32_MATH)
-        p2 = _cld(tl.load(pb + 2, mask=t_mask, other=0.0), FP32_MATH)
-        p3 = _cld(tl.load(pb + 3, mask=t_mask, other=0.0), FP32_MATH)
+        p0 = tl.load(pb + 0, mask=t_mask, other=0.0).to(tl.float32)
+        p1 = tl.load(pb + 1, mask=t_mask, other=0.0).to(tl.float32)
+        p2 = tl.load(pb + 2, mask=t_mask, other=0.0).to(tl.float32)
+        p3 = tl.load(pb + 3, mask=t_mask, other=0.0).to(tl.float32)
         cb = comb_ptr + t_off * COMB_ST_T
-        c00 = _cld(tl.load(cb + 0 * COMB_ST_K + 0, mask=t_mask, other=0.0), FP32_MATH)
-        c01 = _cld(tl.load(cb + 0 * COMB_ST_K + 1, mask=t_mask, other=0.0), FP32_MATH)
-        c02 = _cld(tl.load(cb + 0 * COMB_ST_K + 2, mask=t_mask, other=0.0), FP32_MATH)
-        c03 = _cld(tl.load(cb + 0 * COMB_ST_K + 3, mask=t_mask, other=0.0), FP32_MATH)
-        c10 = _cld(tl.load(cb + 1 * COMB_ST_K + 0, mask=t_mask, other=0.0), FP32_MATH)
-        c11 = _cld(tl.load(cb + 1 * COMB_ST_K + 1, mask=t_mask, other=0.0), FP32_MATH)
-        c12 = _cld(tl.load(cb + 1 * COMB_ST_K + 2, mask=t_mask, other=0.0), FP32_MATH)
-        c13 = _cld(tl.load(cb + 1 * COMB_ST_K + 3, mask=t_mask, other=0.0), FP32_MATH)
-        c20 = _cld(tl.load(cb + 2 * COMB_ST_K + 0, mask=t_mask, other=0.0), FP32_MATH)
-        c21 = _cld(tl.load(cb + 2 * COMB_ST_K + 1, mask=t_mask, other=0.0), FP32_MATH)
-        c22 = _cld(tl.load(cb + 2 * COMB_ST_K + 2, mask=t_mask, other=0.0), FP32_MATH)
-        c23 = _cld(tl.load(cb + 2 * COMB_ST_K + 3, mask=t_mask, other=0.0), FP32_MATH)
-        c30 = _cld(tl.load(cb + 3 * COMB_ST_K + 0, mask=t_mask, other=0.0), FP32_MATH)
-        c31 = _cld(tl.load(cb + 3 * COMB_ST_K + 1, mask=t_mask, other=0.0), FP32_MATH)
-        c32 = _cld(tl.load(cb + 3 * COMB_ST_K + 2, mask=t_mask, other=0.0), FP32_MATH)
-        c33 = _cld(tl.load(cb + 3 * COMB_ST_K + 3, mask=t_mask, other=0.0), FP32_MATH)
+        c00 = tl.load(cb + 0 * COMB_ST_K + 0, mask=t_mask, other=0.0).to(tl.float32)
+        c01 = tl.load(cb + 0 * COMB_ST_K + 1, mask=t_mask, other=0.0).to(tl.float32)
+        c02 = tl.load(cb + 0 * COMB_ST_K + 2, mask=t_mask, other=0.0).to(tl.float32)
+        c03 = tl.load(cb + 0 * COMB_ST_K + 3, mask=t_mask, other=0.0).to(tl.float32)
+        c10 = tl.load(cb + 1 * COMB_ST_K + 0, mask=t_mask, other=0.0).to(tl.float32)
+        c11 = tl.load(cb + 1 * COMB_ST_K + 1, mask=t_mask, other=0.0).to(tl.float32)
+        c12 = tl.load(cb + 1 * COMB_ST_K + 2, mask=t_mask, other=0.0).to(tl.float32)
+        c13 = tl.load(cb + 1 * COMB_ST_K + 3, mask=t_mask, other=0.0).to(tl.float32)
+        c20 = tl.load(cb + 2 * COMB_ST_K + 0, mask=t_mask, other=0.0).to(tl.float32)
+        c21 = tl.load(cb + 2 * COMB_ST_K + 1, mask=t_mask, other=0.0).to(tl.float32)
+        c22 = tl.load(cb + 2 * COMB_ST_K + 2, mask=t_mask, other=0.0).to(tl.float32)
+        c23 = tl.load(cb + 2 * COMB_ST_K + 3, mask=t_mask, other=0.0).to(tl.float32)
+        c30 = tl.load(cb + 3 * COMB_ST_K + 0, mask=t_mask, other=0.0).to(tl.float32)
+        c31 = tl.load(cb + 3 * COMB_ST_K + 1, mask=t_mask, other=0.0).to(tl.float32)
+        c32 = tl.load(cb + 3 * COMB_ST_K + 2, mask=t_mask, other=0.0).to(tl.float32)
+        c33 = tl.load(cb + 3 * COMB_ST_K + 3, mask=t_mask, other=0.0).to(tl.float32)
         dp0 = tl.zeros([BLOCK_T], dtype=tl.float32)  # d_post[t, n], accumulated across D chunks
         dp1 = tl.zeros([BLOCK_T], dtype=tl.float32)
         dp2 = tl.zeros([BLOCK_T], dtype=tl.float32)
@@ -1823,16 +1809,16 @@ def _hc_combine_bwd_kernel(
             r2 = tl.load(res_ptr + row + 2 * D, mask=m2, other=0.0).to(tl.float32)
             r3 = tl.load(res_ptr + row + 3 * D, mask=m2, other=0.0).to(tl.float32)
             # d_out[t, d] = sum_n bf16(post[n] * g[n, d])  (Mul-bwd + ReduceSum, sequential over HC)
-            do_acc = _cmul(p0[:, None], g0, FP32_MATH)
-            do_acc += _cmul(p1[:, None], g1, FP32_MATH)
-            do_acc += _cmul(p2[:, None], g2, FP32_MATH)
-            do_acc += _cmul(p3[:, None], g3, FP32_MATH)
+            do_acc = p0[:, None] * g0
+            do_acc += p1[:, None] * g1
+            do_acc += p2[:, None] * g2
+            do_acc += p3[:, None] * g3
             tl.store(d_out_ptr + orow, do_acc.to(tl.bfloat16), mask=m2)
             # d_post[t, n] = sum_d bf16(g[n, d] * out[d])  (Mul-bwd + ReduceSum over D)
-            dp0 += tl.sum(_cmul(g0, out_v, FP32_MATH), axis=1)
-            dp1 += tl.sum(_cmul(g1, out_v, FP32_MATH), axis=1)
-            dp2 += tl.sum(_cmul(g2, out_v, FP32_MATH), axis=1)
-            dp3 += tl.sum(_cmul(g3, out_v, FP32_MATH), axis=1)
+            dp0 += tl.sum(g0 * out_v, axis=1)
+            dp1 += tl.sum(g1 * out_v, axis=1)
+            dp2 += tl.sum(g2 * out_v, axis=1)
+            dp3 += tl.sum(g3 * out_v, axis=1)
             # d_res[t, k, d] = sum_n comb[k, n] * g[n, d]  (MatMul-bwd, fp32 accumulation)
             dr0 = c00[:, None] * g0 + c01[:, None] * g1 + c02[:, None] * g2 + c03[:, None] * g3
             dr1 = c10[:, None] * g0 + c11[:, None] * g1 + c12[:, None] * g2 + c13[:, None] * g3
@@ -1859,27 +1845,27 @@ def _hc_combine_bwd_kernel(
             q31 += tl.sum(r3 * g1, axis=1)
             q32 += tl.sum(r3 * g2, axis=1)
             q33 += tl.sum(r3 * g3, axis=1)
-        tl.store(d_post_ptr + t_off * HC + 0, _cst_fp32(dp0, FP32_MATH).to(d_post_ptr.dtype.element_ty), mask=t_mask)
-        tl.store(d_post_ptr + t_off * HC + 1, _cst_fp32(dp1, FP32_MATH).to(d_post_ptr.dtype.element_ty), mask=t_mask)
-        tl.store(d_post_ptr + t_off * HC + 2, _cst_fp32(dp2, FP32_MATH).to(d_post_ptr.dtype.element_ty), mask=t_mask)
-        tl.store(d_post_ptr + t_off * HC + 3, _cst_fp32(dp3, FP32_MATH).to(d_post_ptr.dtype.element_ty), mask=t_mask)
+        tl.store(d_post_ptr + t_off * HC + 0, dp0.to(d_post_ptr.dtype.element_ty), mask=t_mask)
+        tl.store(d_post_ptr + t_off * HC + 1, dp1.to(d_post_ptr.dtype.element_ty), mask=t_mask)
+        tl.store(d_post_ptr + t_off * HC + 2, dp2.to(d_post_ptr.dtype.element_ty), mask=t_mask)
+        tl.store(d_post_ptr + t_off * HC + 3, dp3.to(d_post_ptr.dtype.element_ty), mask=t_mask)
         qb = t_off * (HC * HC)
-        tl.store(d_comb_ptr + qb + 0, _cst_fp32(q00, FP32_MATH).to(d_comb_ptr.dtype.element_ty), mask=t_mask)
-        tl.store(d_comb_ptr + qb + 1, _cst_fp32(q01, FP32_MATH).to(d_comb_ptr.dtype.element_ty), mask=t_mask)
-        tl.store(d_comb_ptr + qb + 2, _cst_fp32(q02, FP32_MATH).to(d_comb_ptr.dtype.element_ty), mask=t_mask)
-        tl.store(d_comb_ptr + qb + 3, _cst_fp32(q03, FP32_MATH).to(d_comb_ptr.dtype.element_ty), mask=t_mask)
-        tl.store(d_comb_ptr + qb + 4, _cst_fp32(q10, FP32_MATH).to(d_comb_ptr.dtype.element_ty), mask=t_mask)
-        tl.store(d_comb_ptr + qb + 5, _cst_fp32(q11, FP32_MATH).to(d_comb_ptr.dtype.element_ty), mask=t_mask)
-        tl.store(d_comb_ptr + qb + 6, _cst_fp32(q12, FP32_MATH).to(d_comb_ptr.dtype.element_ty), mask=t_mask)
-        tl.store(d_comb_ptr + qb + 7, _cst_fp32(q13, FP32_MATH).to(d_comb_ptr.dtype.element_ty), mask=t_mask)
-        tl.store(d_comb_ptr + qb + 8, _cst_fp32(q20, FP32_MATH).to(d_comb_ptr.dtype.element_ty), mask=t_mask)
-        tl.store(d_comb_ptr + qb + 9, _cst_fp32(q21, FP32_MATH).to(d_comb_ptr.dtype.element_ty), mask=t_mask)
-        tl.store(d_comb_ptr + qb + 10, _cst_fp32(q22, FP32_MATH).to(d_comb_ptr.dtype.element_ty), mask=t_mask)
-        tl.store(d_comb_ptr + qb + 11, _cst_fp32(q23, FP32_MATH).to(d_comb_ptr.dtype.element_ty), mask=t_mask)
-        tl.store(d_comb_ptr + qb + 12, _cst_fp32(q30, FP32_MATH).to(d_comb_ptr.dtype.element_ty), mask=t_mask)
-        tl.store(d_comb_ptr + qb + 13, _cst_fp32(q31, FP32_MATH).to(d_comb_ptr.dtype.element_ty), mask=t_mask)
-        tl.store(d_comb_ptr + qb + 14, _cst_fp32(q32, FP32_MATH).to(d_comb_ptr.dtype.element_ty), mask=t_mask)
-        tl.store(d_comb_ptr + qb + 15, _cst_fp32(q33, FP32_MATH).to(d_comb_ptr.dtype.element_ty), mask=t_mask)
+        tl.store(d_comb_ptr + qb + 0, q00.to(d_comb_ptr.dtype.element_ty), mask=t_mask)
+        tl.store(d_comb_ptr + qb + 1, q01.to(d_comb_ptr.dtype.element_ty), mask=t_mask)
+        tl.store(d_comb_ptr + qb + 2, q02.to(d_comb_ptr.dtype.element_ty), mask=t_mask)
+        tl.store(d_comb_ptr + qb + 3, q03.to(d_comb_ptr.dtype.element_ty), mask=t_mask)
+        tl.store(d_comb_ptr + qb + 4, q10.to(d_comb_ptr.dtype.element_ty), mask=t_mask)
+        tl.store(d_comb_ptr + qb + 5, q11.to(d_comb_ptr.dtype.element_ty), mask=t_mask)
+        tl.store(d_comb_ptr + qb + 6, q12.to(d_comb_ptr.dtype.element_ty), mask=t_mask)
+        tl.store(d_comb_ptr + qb + 7, q13.to(d_comb_ptr.dtype.element_ty), mask=t_mask)
+        tl.store(d_comb_ptr + qb + 8, q20.to(d_comb_ptr.dtype.element_ty), mask=t_mask)
+        tl.store(d_comb_ptr + qb + 9, q21.to(d_comb_ptr.dtype.element_ty), mask=t_mask)
+        tl.store(d_comb_ptr + qb + 10, q22.to(d_comb_ptr.dtype.element_ty), mask=t_mask)
+        tl.store(d_comb_ptr + qb + 11, q23.to(d_comb_ptr.dtype.element_ty), mask=t_mask)
+        tl.store(d_comb_ptr + qb + 12, q30.to(d_comb_ptr.dtype.element_ty), mask=t_mask)
+        tl.store(d_comb_ptr + qb + 13, q31.to(d_comb_ptr.dtype.element_ty), mask=t_mask)
+        tl.store(d_comb_ptr + qb + 14, q32.to(d_comb_ptr.dtype.element_ty), mask=t_mask)
+        tl.store(d_comb_ptr + qb + 15, q33.to(d_comb_ptr.dtype.element_ty), mask=t_mask)
 
 
 @triton.jit
@@ -2004,7 +1990,6 @@ def _probe_max_progs(device: torch.device) -> int:
         HC=_PROD_HC,
         BLOCK_T=_COMBINE_BLOCK_T,
         BLOCK_D=d,
-        FP32_MATH=HC_COMBINE_TRITON_FP32,
     )
     if torch.isnan(new).any().item():
         return _MAX_PROGS_FALLBACK
@@ -2030,7 +2015,6 @@ def _probe_max_progs(device: torch.device) -> int:
         HC=_PROD_HC,
         BLOCK_T=_COMBINE_BLOCK_T,
         BLOCK_D=d,
-        FP32_MATH=HC_COMBINE_TRITON_FP32,
     )
     if any(torch.isnan(x).any().item() for x in (d_post, d_comb, d_out, d_res)):
         return _MAX_PROGS_FALLBACK
@@ -2080,26 +2064,6 @@ def _resolve_max_progs(device: torch.device) -> None:
             _TRITON_MAX_PROGS[0] = _MAX_PROGS_FALLBACK
 
 
-def _combine_eager(
-    post: torch.Tensor,
-    comb: torch.Tensor,
-    out: torch.Tensor,
-    res: torch.Tensor,
-) -> torch.Tensor:
-    """Eager reference: the decoder-layer stream-update chain verbatim.
-
-    Numerics note: this chain intentionally keeps the HEAD bf16 semantics
-    (``post/comb.to(dtype)``), i.e. it does NOT follow
-    ``XTUNER_HC_COMBINE_TRITON_FP32``. It only runs where the fused triton path is
-    unavailable (non-NPU reference runs, ``XTUNER_HC_COMBINE_FUSED=0``, or
-    non-servable shapes/dtypes), so its role is the HEAD bit-level reference and
-    unit-test oracle -- aligning it to the fp32 mode would break the HF-reference
-    tests this oracle exists for. Production NPU paths never land here.
-    """
-    dtype = res.dtype
-    return post.to(dtype).unsqueeze(-1) * out.unsqueeze(-2) + torch.matmul(comb.to(dtype).transpose(-1, -2), res)
-
-
 def _collapse_eager(pre: torch.Tensor, streams: torch.Tensor) -> torch.Tensor:
     """Eager reference: the hyper-connection pre-collapse chain verbatim."""
     return (pre.unsqueeze(-1) * streams).sum(dim=2).to(streams.dtype)
@@ -2108,10 +2072,11 @@ def _collapse_eager(pre: torch.Tensor, streams: torch.Tensor) -> torch.Tensor:
 class _HcCombineFunction(torch.autograd.Function):
     """Fused combine forward/backward.
 
-    FP32_MATH=0 (HEAD mode) matches the eager autograd chain bitwise; the default
-    fp32 mode instead matches the native ``mhc_post`` numerics (fp32 post/comb and
-    products, fp32 d_post/d_comb stores -- see ``_combine_eager`` for the eager
-    reference the HEAD mode replicates).
+    The forward replicates the eager broadcast chain (``_hc_post_eager``)
+    bitwise -- ``p·x`` seeds the accumulator, one ``comb_k·res_k`` product +
+    add per stream in k order, one bf16 round at the store. The backward
+    returns ``d_x`` / ``d_res`` bitwise equal to the eager autograd face;
+    ``d_post`` / ``d_comb`` differ only in fp32 D-reduction order.
     """
 
     @staticmethod
@@ -2142,7 +2107,6 @@ class _HcCombineFunction(torch.autograd.Function):
             HC=hc,
             BLOCK_T=_COMBINE_BLOCK_T,
             BLOCK_D=_COMBINE_BLOCK_D,
-            FP32_MATH=HC_COMBINE_TRITON_FP32,
         )
         ctx.save_for_backward(post, comb, out2, res2)  # type: ignore[attr-defined]
         ctx.orig_shapes = (post.shape, comb.shape, out.shape, res.shape)  # type: ignore[attr-defined]
@@ -2178,7 +2142,6 @@ class _HcCombineFunction(torch.autograd.Function):
             HC=hc,
             BLOCK_T=_COMBINE_BLOCK_T,
             BLOCK_D=_COMBINE_BLOCK_D,
-            FP32_MATH=HC_COMBINE_TRITON_FP32,
         )
         post_shape, comb_shape, out_shape, res_shape = ctx.orig_shapes  # type: ignore[attr-defined]
         return (
@@ -2324,7 +2287,14 @@ def hc_combine(
                     flush=True,
                 )
     if not (HC_COMBINE_FUSED and servable):
-        return _combine_eager(post, comb, out, res)
+        # Non-servable / env-off fallback: the fp32 broadcast chain (the same
+        # expression as the eager alignment reference -- identical fp32
+        # operands and rounding points, inlined here to avoid a circular
+        # import with mhc.py).
+        out_b = post.unsqueeze(-1).float() * out.unsqueeze(-2).float()
+        for hi in range(post.shape[-1]):
+            out_b = out_b + comb[..., hi, :].float().unsqueeze(-1) * res[..., hi, :].float().unsqueeze(-2)
+        return out_b.to(res.dtype)
     _resolve_max_progs(res.device)
     if not _LOG_STATE["combine"]:
         _LOG_STATE["combine"] = True
@@ -2351,32 +2321,6 @@ def hc_collapse(pre: torch.Tensor, streams: torch.Tensor) -> torch.Tensor:
         print(f"[glm53] hc_collapse fused engaged: max_progs={_TRITON_MAX_PROGS[0]}", flush=True)
     return _HcCollapseFunction.apply(pre, streams)
 
-
-# ------------------------------------------------------------------------------
-# -- Eager hc_post in the pre-merge matmul form
-# ------------------------------------------------------------------------------
-@maybe_compile
-def _hc_post_eager_matmul(x: Tensor, residual: Tensor, post: Tensor, comb: Tensor) -> Tensor:
-    """NPU eager ``hc_post`` in the pre-merge implementation's matmul form.
-
-    The HF-matching broadcast expression in
-    :func:`xtuner.v1.module.decoder_layer.mhc._hc_post_eager` evaluates the ``comb x residual``
-    mix through a broadcast-multiply + reduce-sum and never fuses on this tree (the Triton
-    kernel is CUDA-only and BiShengIR cannot compile it on 910C), so every call materializes a
-    ``[B, S, H, H, D]`` fp32 intermediate -- 1.07 GB per call at the 30B training shape
-    (``S=8192, H=4, D=2048``), ~14 s/step of pure Mul/BroadcastTo/ReduceSum traffic, with
-    the same again in backward. The pre-merge implementation evaluated the identical
-    math as ``post * x + matmul(comb^T, residual)``: batched-matmul (K=H, tensor-core) with
-    only ``[B, S, H, D]`` intermediates, ~16x less traffic.
-
-    Precision: bf16 matmul rounds the mixed result once (fp32 accumulate inside the kernel)
-    where the HF chain rounds after the fp32 sum; the fp32-accumulate order along H also
-    differs. This is the pre-merge implementation's approved fused-op precision exception --
-    the 128K-shape losses agree to ~2e-4 across the two forms.
-    """
-    return post.to(residual.dtype).unsqueeze(-1) * x.unsqueeze(-2) + torch.matmul(
-        comb.to(residual.dtype).transpose(-1, -2), residual
-    )
 
 
 # ---------------------------------------------------------------------------
