@@ -48,6 +48,7 @@ from xtuner.v1.model.moe.glm52 import DSAMLAConfig
 from xtuner.v1.model.utils import apply_activation_checkpointing
 from xtuner.v1.ops.sparse_mla import npu_sparse_mla as npu_sparse_mla_mod
 from xtuner.v1.ops.sparse_mla import sparse_mla
+from xtuner.v1.ops.sparse_mla.protocol import DSAIndexerBackend, SparseMLABackend
 from xtuner.v1.utils.test_utils import init_data_mesh
 
 
@@ -487,10 +488,11 @@ class TestNPUSparseMLAPackedTND:
 def _tiny_dsa_attention(
     indexer_types: list[str] | None = None,
     layer_idx: int = 0,
-    sparse_mla_backend: str = "torch_npu",
+    sparse_mla_backend: SparseMLABackend = "torch_npu",
     seq_len: int = 128,
     num_heads: int = 8,
     indexer_topk: int = 32,
+    indexer_backend: DSAIndexerBackend | None = None,
 ):
     """构建一个最小 DSA-MLA attention 模块用于测试。"""
     torch.manual_seed(42)
@@ -508,6 +510,8 @@ def _tiny_dsa_attention(
         indexer_types=indexer_types or ["full"],
         sparse_mla_backend=sparse_mla_backend,
     )
+    if indexer_backend is not None:
+        config.indexer_backend = indexer_backend
     attention = config.build(hidden_size=256, layer_idx=layer_idx)
     device = "npu" if _npu_available() else "cpu"
     return attention.to(device)
@@ -1235,3 +1239,375 @@ if __name__ == "__main__":
     pytest.main([__file__, "-v", "-s"])
 
 
+# ── GLM-5.2 fused producer, packed rows ──────
+
+
+class TestPackRowsSpanDense:
+    """CPU unit tests for the row compaction itself (no kernel involved)."""
+
+    def test_pack_moves_invalid_to_tail_and_keeps_order(self):
+        from xtuner.v1.ops.sparse_mla.npu_indexer import _pack_rows_span_dense
+
+        # Valid entries scattered with in-span -1 padding (the kernel rectangle).
+        rows = torch.tensor(
+            [[[7, -1, 3, -1, 9, -1, -1, -1]], [[5, 6, 7, 8, 9, 10, 11, 12]]],
+            dtype=torch.int32,
+        )
+        packed = _pack_rows_span_dense(rows)
+        assert packed.dtype == torch.int32 and packed.shape == rows.shape
+        assert torch.equal(packed[0, 0], torch.tensor([7, 3, 9, -1, -1, -1, -1, -1], dtype=torch.int32))
+        # All-valid row: the pack is the identity.
+        assert torch.equal(packed[1, 0], rows[1, 0])
+
+    def test_pack_is_permutation_no_duplicates(self):
+        from xtuner.v1.ops.sparse_mla.npu_indexer import _pack_rows_span_dense
+
+        torch.manual_seed(0)
+        rows = torch.randint(0, 100, (4, 1, 8), dtype=torch.int32)
+        rows[0, 0, 2] = -1
+        rows[2, 0, :5] = -1
+        packed = _pack_rows_span_dense(rows)
+        for r in range(rows.shape[0]):
+            src = sorted(x for x in rows[r, 0].tolist() if x >= 0)
+            dst = sorted(x for x in packed[r, 0].tolist() if x >= 0)
+            assert src == dst, f"row {r}: valid set changed by the pack"
+            n_valid = len(src)
+            assert (packed[r, 0, n_valid:] == -1).all(), f"row {r}: -1 not confined to the tail"
+
+
+def _assert_packed_rows(ids, seq_ctx, starts, ends, ids_ref) -> None:
+    """Packed-contract checks shared by the producer tests.
+
+    Per row: -1 confined to the tail, valid count == min(span, topk), every
+    selection inside the query's read span, and vs the torch reference -- the
+    exact visible-span set for short rows, matching size for long rows.
+    """
+    for q in range(ids.shape[0]):
+        row = ids[q, 0]
+        span = int(ends[q] - starts[q])
+        topk = row.shape[0]
+        valid_mask = row >= 0
+        n_valid = int(valid_mask.sum())
+        assert (row[n_valid:] == -1).all(), f"query {q}: -1 inside the packed prefix"
+        assert n_valid == min(span, topk), f"query {q}: {n_valid} valid != min(span {span}, K {topk})"
+        assert bool(((row[valid_mask] >= starts[q]) & (row[valid_mask] < ends[q])).all()), (
+            f"query {q}: selected index outside the read span"
+        )
+        ref_valid = set(ids_ref[q, 0][ids_ref[q, 0] >= 0].tolist())
+        npu_valid = set(row[valid_mask].tolist())
+        if span <= topk:
+            assert npu_valid == ref_valid == set(range(int(starts[q]), int(ends[q]))), (
+                f"query {q}: short-row set mismatch vs torch reference"
+            )
+        else:
+            assert len(npu_valid) == len(ref_valid) == topk, f"query {q}: long-row size mismatch"
+
+
+@pytest.mark.skipif(not _npu_available(), reason="requires NPU environment")
+class TestNPUPackedProducer:
+    """End-to-end checks for the env-gated fused producer under the packed contract."""
+
+    SEQ_LENS = [16, 64, 96]  # spans 1..16 (short rows), 33..64 and 65..96 (long rows, topk=32)
+
+    def _build_inputs(self, device):
+        torch.manual_seed(123)
+        total = sum(self.SEQ_LENS)
+        hidden = torch.randn(1, total, 256, device=device, dtype=torch.bfloat16) * 0.02
+        position_embeddings = (
+            torch.randn(1, total, 64, device=device, dtype=torch.bfloat16) * 0.01,
+            torch.randn(1, total, 64, device=device, dtype=torch.bfloat16) * 0.01,
+        )
+        cu = torch.cumsum(torch.tensor([0] + self.SEQ_LENS, dtype=torch.int32, device=device), 0)
+        seq_ctx = SequenceContext(
+            input_ids=torch.arange(total, device=device).unsqueeze(0).long(),
+            cu_seq_lens_q=cu,
+            cu_seq_lens_k=cu,
+            max_length_q=max(self.SEQ_LENS),
+            max_length_k=max(self.SEQ_LENS),
+            device=device,
+            shard_start=0,
+            shard_size=total,
+        )
+        return hidden, position_embeddings, seq_ctx
+
+    def test_packed_rows_satisfy_span_contract_vs_torch(self, monkeypatch):
+        """Packed producer rows: -1 only beyond the read span; short rows == torch reference set."""
+
+        device = "npu"
+        attn_torch = _tiny_dsa_attention(
+            indexer_types=["full"],
+            sparse_mla_backend="torch_npu",
+            indexer_backend="torch",
+        ).to(device)
+        attn_npu = _tiny_dsa_attention(
+            indexer_types=["full"],
+            sparse_mla_backend="torch_npu",
+            indexer_backend="torch_npu",
+        ).to(device)
+        hidden, position_embeddings, seq_ctx = self._build_inputs(device)
+
+        with torch.no_grad():
+            ids_torch = attn_torch(hidden, position_embeddings, seq_ctx)["dsa_topk_ids"]
+            ids_npu = attn_npu(hidden, position_embeddings, seq_ctx)["dsa_topk_ids"]
+        _sync()
+
+        assert ids_npu.dtype == torch.int32
+        starts, ends = seq_ctx.packed_causal_query_ranges(ids_npu.shape[0], device)
+        _assert_packed_rows(ids_npu, seq_ctx, starts, ends, ids_torch.to(torch.int32))
+
+        del attn_torch, attn_npu, ids_torch, ids_npu, seq_ctx
+        torch.npu.empty_cache()
+
+    def test_sfa_backward_matches_torch_consumer_on_packed_rows(self, monkeypatch):
+        """Same packed rows fed to the SFA kernel and the torch reference consumer.
+
+        Feeding identical index rows isolates the layout contract from scoring:
+        any remaining delta is pure kernel-vs-torch numerics on the same
+        selection, which is what the dkv anchor must bound.
+        """
+
+        device = "npu"
+        attn_sfa = _tiny_dsa_attention(
+            indexer_types=["full"],
+            sparse_mla_backend="torch_npu",
+            indexer_backend="torch_npu",
+        ).to(device)
+        attn_ref = _tiny_dsa_attention(
+            indexer_types=["full"],
+            sparse_mla_backend="torch",
+            indexer_backend="torch_npu",
+        ).to(device)
+        hidden, position_embeddings, seq_ctx = self._build_inputs(device)
+
+        with torch.no_grad():
+            producer = attn_sfa(hidden, position_embeddings, seq_ctx)["dsa_topk_ids"]
+
+        def _run(attn, seq_ctx_arg, ids):
+            h = hidden.detach().clone().requires_grad_(True)
+            out = attn(h, position_embeddings, seq_ctx_arg, dsa_topk_ids=ids)
+            loss = out["projected_output"].float().sum()
+            loss.backward()
+            _sync()
+            return out["projected_output"].detach(), h.grad
+
+        out_sfa, grad_sfa = _run(attn_sfa, seq_ctx, producer)
+        out_ref, grad_ref = _run(attn_ref, seq_ctx, producer)
+
+        assert torch.isfinite(out_sfa).all() and torch.isfinite(grad_sfa).all()
+        rel = (grad_sfa.float() - grad_ref.float()).norm() / (grad_ref.float().norm() + 1e-12)
+        assert rel.item() < GRAD_RELATIVE_ERROR_THRESHOLD, f"hidden grad rel err {rel.item():.4f}"
+        cos = torch.nn.functional.cosine_similarity(grad_sfa.float().flatten(), grad_ref.float().flatten(), dim=0)
+        assert cos.item() > GRAD_COSINE_SIM_THRESHOLD, f"hidden grad cosine {cos.item():.6f}"
+
+        # dkv anchor: kv_b_proj grad vs the torch consumer on the same selection.
+        ref_params = dict(attn_ref.named_parameters())
+        for name, p_sfa in attn_sfa.named_parameters():
+            if "kv_b_proj" not in name or p_sfa.grad is None:
+                continue
+            p_ref = ref_params.get(name)
+            if p_ref is None or p_ref.grad is None:
+                continue
+            kv_rel = (p_sfa.grad.float() - p_ref.grad.float()).norm() / (p_ref.grad.float().norm() + 1e-12)
+            assert kv_rel.item() < GRAD_RELATIVE_ERROR_THRESHOLD, f"{name} grad rel err {kv_rel.item():.4f}"
+
+        del attn_sfa, attn_ref, producer, out_sfa, out_ref, grad_sfa, grad_ref, seq_ctx
+        torch.npu.empty_cache()
+
+
+@pytest.mark.skipif(not _npu_available(), reason="requires NPU environment")
+class TestNPUPackedProducerPaths:
+    """Path coverage for the packed producer: BSND single segment and SP>1 (V2)."""
+
+    def test_bsnd_single_segment_matches_torch(self, monkeypatch):
+        """Single-segment batch routes to BSND: same packed contract as TND."""
+        from xtuner.v1.ops.sparse_mla import npu_indexer
+        from xtuner.v1.ops.sparse_mla.pytorch import torch_dsa_topk_indices
+
+        device = "npu"
+        seq_lens = [4096]
+        total = sum(seq_lens)
+        cu = torch.cumsum(torch.tensor([0] + seq_lens, dtype=torch.int32), 0).to(device).to(torch.int32)
+        seq_ctx = SequenceContext(
+            input_ids=torch.arange(total, device=device).unsqueeze(0).long(),
+            cu_seq_lens_q=cu,
+            cu_seq_lens_k=cu,
+            max_length_q=total,
+            max_length_k=total,
+            device=device,
+            shard_start=0,
+            shard_size=total,
+        )
+        torch.manual_seed(7)
+        q = torch.randn(1, total, 4, 128, device=device, dtype=torch.bfloat16) * 0.02
+        k = torch.randn(1, total, 128, device=device, dtype=torch.bfloat16) * 0.02
+        w = torch.randn(1, total, 4, device=device, dtype=torch.float32) * 0.02
+
+        ids = npu_indexer.npu_dsa_topk_indices(q, k, w, seq_ctx, index_head_dim=128, index_topk=32)
+        ids_ref = torch_dsa_topk_indices(q, k, w, seq_ctx, index_head_dim=128, index_topk=32).to(torch.int32)
+        _sync()
+        starts, ends = seq_ctx.packed_causal_query_ranges(total, device)
+        _assert_packed_rows(ids, seq_ctx, starts, ends, ids_ref)
+        del q, k, w, ids, ids_ref, seq_ctx
+        torch.npu.empty_cache()
+
+    def test_sp2_single_and_multi_segment_match_full_reference(self, tmp_path):
+        """SP=2 shards (single and multi segment) route to V2 and match the full-sequence reference.
+
+        Runs two HCCL ranks via mp.spawn (one NPU per rank), plain-pytest friendly.
+        """
+        import torch.multiprocessing as mp
+
+        mp.spawn(
+            TestNPUPackedProducerPaths._sp2_worker,
+            args=(2, str(tmp_path / "hccl_init")),
+            nprocs=2,
+            join=True,
+        )
+
+    @classmethod
+    def _sp2_worker(cls, rank, world_size, init_path):
+
+        import torch.distributed as dist
+        from torch.distributed.device_mesh import init_device_mesh
+
+        from xtuner.v1.ops.sparse_mla import npu_indexer
+        from xtuner.v1.ops.sparse_mla.pytorch import torch_dsa_topk_indices
+
+        dist.init_process_group("hccl", rank=rank, world_size=world_size, init_method=f"file://{init_path}")
+        try:
+            torch.npu.set_device(rank)
+            device = f"npu:{rank}"
+            # Training passes the 1-D "sp" sub-mesh (`self.data_mesh["sp"]`); SequenceContext.get_local_rank requires
+            # ndim == 1, so build the 2-D mesh only to slice "sp" out of it.
+            data_mesh = init_device_mesh("npu", (1, world_size), mesh_dim_names=("dp", "sp"))
+            mesh = data_mesh["sp"]
+            sp_size = mesh.size()
+
+            for seq_lens in ([512], [128, 128, 256]):  # single global segment AND multi segment
+                total = sum(seq_lens)
+                shard = total // sp_size
+                shard_start = rank * shard
+                cu = torch.cumsum(torch.tensor([0] + seq_lens, dtype=torch.int32), 0).to(device).to(torch.int32)
+                full_ctx = SequenceContext(
+                    input_ids=torch.arange(total, device=device).unsqueeze(0).long(),
+                    cu_seq_lens_q=cu,
+                    cu_seq_lens_k=cu,
+                    max_length_q=max(seq_lens),
+                    max_length_k=max(seq_lens),
+                    device=device,
+                    shard_start=0,
+                    shard_size=total,
+                )
+                sp_ctx = SequenceContext(
+                    input_ids=torch.arange(total, device=device).unsqueeze(0).long(),
+                    cu_seq_lens_q=cu,
+                    cu_seq_lens_k=cu,
+                    max_length_q=max(seq_lens),
+                    max_length_k=max(seq_lens),
+                    device=device,
+                    shard_start=shard_start,
+                    shard_size=shard,
+                    sequence_parallel_mesh=mesh,
+                )
+                torch.manual_seed(11)
+                q_full = torch.randn(1, total, 4, 128, device=device, dtype=torch.bfloat16) * 0.02
+                k_full = torch.randn(1, total, 128, device=device, dtype=torch.bfloat16) * 0.02
+                w_full = torch.randn(1, total, 4, device=device, dtype=torch.float32) * 0.02
+
+                # Producer sees the local shard's q/w and the SP-gathered (full) k.
+                ids = npu_indexer.npu_dsa_topk_indices(
+                    q_full[:, shard_start : shard_start + shard].contiguous(),
+                    k_full,
+                    w_full[:, shard_start : shard_start + shard].contiguous(),
+                    sp_ctx,
+                    index_head_dim=128,
+                    index_topk=32,
+                )
+                ids_ref = torch_dsa_topk_indices(q_full, k_full, w_full, full_ctx, index_head_dim=128, index_topk=32)
+                torch.npu.synchronize()
+                starts, ends = sp_ctx.packed_causal_query_ranges(shard, device)
+                _assert_packed_rows(
+                    ids, sp_ctx, starts, ends, ids_ref[shard_start : shard_start + shard].to(torch.int32)
+                )
+                del q_full, k_full, w_full, ids, ids_ref, full_ctx, sp_ctx
+                torch.npu.empty_cache()
+        finally:
+            dist.destroy_process_group()
+
+
+    def test_narrow_rows_when_kv_len_below_topk(self, monkeypatch):
+        """kv_len < index_topk shrinks the row width; contract still holds vs torch."""
+        from xtuner.v1.ops.sparse_mla import npu_indexer
+        from xtuner.v1.ops.sparse_mla.pytorch import torch_dsa_topk_indices
+
+        device = "npu"
+        seq_lens = [4, 4]
+        total = sum(seq_lens)
+        cu = torch.cumsum(torch.tensor([0] + seq_lens, dtype=torch.int32), 0).to(device).to(torch.int32)
+        seq_ctx = SequenceContext(
+            input_ids=torch.arange(total, device=device).unsqueeze(0).long(),
+            cu_seq_lens_q=cu,
+            cu_seq_lens_k=cu,
+            max_length_q=total,
+            max_length_k=total,
+            device=device,
+            shard_start=0,
+            shard_size=total,
+        )
+        torch.manual_seed(3)
+        q = torch.randn(1, total, 4, 128, device=device, dtype=torch.bfloat16) * 0.02
+        k = torch.randn(1, total, 128, device=device, dtype=torch.bfloat16) * 0.02
+        w = torch.randn(1, total, 4, device=device, dtype=torch.float32) * 0.02
+
+        # index_topk (32) exceeds kv_len (8): both producers must shrink rows to kv_len.
+        ids = npu_indexer.npu_dsa_topk_indices(q, k, w, seq_ctx, index_head_dim=128, index_topk=32)
+        ids_ref = torch_dsa_topk_indices(q, k, w, seq_ctx, index_head_dim=128, index_topk=32).to(torch.int32)
+        _sync()
+        assert ids.shape == ids_ref.shape == (total, 1, total), f"narrow width mismatch: {ids.shape}"
+        starts, ends = seq_ctx.packed_causal_query_ranges(total, device)
+        _assert_packed_rows(ids, seq_ctx, starts, ends, ids_ref)
+        del q, k, w, ids, ids_ref, seq_ctx
+        torch.npu.empty_cache()
+
+    @pytest.mark.skipif(not _npu_available(), reason="requires NPU environment")
+    def test_long_rows_strict_at_production_scale(self, monkeypatch):
+        """span > topk at production-like scale: exactly topk distinct in-span selections per row.
+
+        Pins the kernel long-row behavior the compaction relies on -- if a
+        kernel build ever returned fewer than topk in-span candidates for long
+        rows, the pack could not repair the rows (in-span -1 would remain) and
+        this test fails before the SFA backward would.
+        """
+        from xtuner.v1.ops.sparse_mla import npu_indexer
+        from xtuner.v1.ops.sparse_mla.pytorch import torch_dsa_topk_indices
+
+        device = "npu"
+        seq_lens = [4096, 4096]
+        total = sum(seq_lens)
+        topk = 2048
+        cu = torch.cumsum(torch.tensor([0] + seq_lens, dtype=torch.int32), 0).to(device).to(torch.int32)
+        seq_ctx = SequenceContext(
+            input_ids=torch.arange(total, device=device).unsqueeze(0).long(),
+            cu_seq_lens_q=cu,
+            cu_seq_lens_k=cu,
+            max_length_q=total,
+            max_length_k=total,
+            device=device,
+            shard_start=0,
+            shard_size=total,
+        )
+        torch.manual_seed(5)
+        q = torch.randn(1, total, 4, 128, device=device, dtype=torch.bfloat16) * 0.02
+        k = torch.randn(1, total, 128, device=device, dtype=torch.bfloat16) * 0.02
+        w = torch.randn(1, total, 4, device=device, dtype=torch.float32) * 0.02
+
+        ids = npu_indexer.npu_dsa_topk_indices(q, k, w, seq_ctx, index_head_dim=128, index_topk=topk)
+        ids_ref = torch_dsa_topk_indices(q, k, w, seq_ctx, index_head_dim=128, index_topk=topk).to(torch.int32)
+        _sync()
+        starts, ends = seq_ctx.packed_causal_query_ranges(total, device)
+        _assert_packed_rows(ids, seq_ctx, starts, ends, ids_ref)
+        # Long rows dominate here (spans 2049..8192 vs topk 2048): most rows full-width.
+        n_full = int((ids >= 0).view(total, -1).sum(-1).eq(topk).sum())
+        assert n_full > total // 2, f"expected mostly long rows, got {n_full}/{total} full"
+        del q, k, w, ids, ids_ref, seq_ctx
+        torch.npu.empty_cache()

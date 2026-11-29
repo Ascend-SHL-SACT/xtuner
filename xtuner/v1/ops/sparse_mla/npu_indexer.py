@@ -1,14 +1,28 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """NPU DSA top-k indexer backend for GLM-5.2.
 
-Three paths:
-  - Single sequence (no packing): BSND layout, kernel handles causal internally.
+:func:`npu_dsa_topk_indices` runs the fused per-token kernel and packs each
+row into the span-dense packed layout (see :func:`kpool_npu.pack_visible_tail_into`):
+slots ``[0, v)`` hold the row's distinct valid tokens and slots ``[v, K)`` hold
+-1, where ``v = min(span_len, K)`` equals the row's causal read span. This is
+the same -1 topology the GLM-5.3 kpool producer emits, so the ``torch_npu``
+sparse-MLA consumer sees a single layout for both models. (The raw kernel
+output pads -1 at arbitrary in-span slots; the pack relocates them beyond the
+read span. The legacy rewrite-to-self consumer was removed with the
+packed-layout owner decision, xtuner#153/#176.)
+
+Fused kernel paths:
+  - Single sequence, SP=1 (no packing): BSND layout, kernel handles causal
+    internally. Weights get the same ``Di**-0.5`` pre-scaling as the TND paths.
   - Packed multi-sequence (SP=1): TND layout + global cu_seq_lens, V1 kernel.
-  - Packed multi-sequence (SP>1): TND layout + prefix-extended KV slice, V2 kernel.
-    KV slice extends before shard_start to include the full segment prefix,
-    enabling the indexer to select top-k from the complete segment KV (not just
-    the local shard). cu_seq_q and cu_seq_kv have the same segment count but
-    different per-segment lengths (V2 supports this natively).
+  - Packed multi-sequence (SP>1): TND layout + prefix-extended KV slice, V2
+    kernel. KV slice extends before shard_start to include the full segment
+    prefix, enabling the indexer to select top-k from the complete segment KV
+    (not just the local shard). cu_seq_q and cu_seq_kv have the same segment
+    count but different per-segment lengths (V2 supports this natively).
+    SP>1 shards always route here -- even a single global segment -- because
+    the BSND path assumes identical query/KV lengths. Verified under SP=2
+    (property test + full training loop).
 
 Reference:
   - MindSpeed: mindspeed/core/transformer/experimental_attention_variant/
@@ -36,13 +50,13 @@ def npu_dsa_topk_indices(
 ) -> torch.Tensor:
     """NPU fused DSA top-k index computation (GLM-5.2 per-token producer).
 
-    Unconditionally unavailable: index rows are span-dense packed (see
-    :func:`kpool_npu.pack_visible_tail_into`) and this producer pads -1 at
-    arbitrary in-span slots, which the kernel backward reads as raw negative
-    indices (AICORE exception). The legacy rewrite-to-self consumer that made
-    it runnable was removed with the packed-layout owner decision (xtuner#153);
-    the GLM-5.3 kpool producer (:func:`kpool_npu.npu_kpool_topk_indices`) builds
-    the packed rows directly.
+    Runs the fused kernel and returns span-dense packed rows (see the module
+    docstring for the layout and the kernel paths).
+
+    Contract (see DSATopKIndicesProtocol): implementations own the full Indexer
+    score scaling, including ``Ni**-0.5``; the caller passes the raw float32
+    ``weights_proj`` output. The TND/BSND paths additionally apply the
+    ``Di**-0.5`` factor their fused kernels expect.
 
     Args:
         q: Indexer query ``[1, S, Ni, Di]``.
@@ -56,15 +70,48 @@ def npu_dsa_topk_indices(
             launch, and non-``None`` values are rejected upstream by
             ``_validate_query_chunk_size``.
 
-    Raises:
-        RuntimeError: always -- see the module note above.
+    Returns:
+        ``[S, 1, K]`` int32 tensor in the span-dense packed layout.
     """
-    raise RuntimeError(
-        "npu_dsa_topk_indices pads -1 inside the causal read span and cannot produce "
-        "the span-dense packed index rows the sparse_mode=3 kernels require "
-        "(use kpool_npu.npu_kpool_topk_indices)"
-    )
+    import torch_npu  # noqa: F401 -- lazy: keeps this module importable off NPU
 
+    weights = weights * (q.shape[2] ** -0.5)
+    query_len = q.shape[1]
+    kv_len = k.shape[1]
+    topk = min(index_topk, kv_len)
+
+    cu_seq_lens = seq_ctx.cu_seq_lens_q
+    # Route on BOTH segment count and SP sharding: under SP>1 even a single
+    # global segment is sharded across ranks, so the local query/KV lengths
+    # diverge and the BSND single-sequence path (which assumes query i attends
+    # KV i over identical lengths) would be wrong -- such shards must take the
+    # TND path (V2 prefix-extended KV slice).
+    sp_mesh = getattr(seq_ctx, "sequence_parallel_mesh", None)
+    if sp_mesh is None:
+        sp_size = 1
+    else:
+        # XTuner's SP mesh is ("dp", "sp") -- the SP dim is the last one;
+        # DeviceMesh.size() requires an explicit dim when ndim > 1.
+        sp_size = sp_mesh.size(sp_mesh.ndim - 1)
+    if sp_size > 1 or cu_seq_lens.numel() - 1 > 1:
+        topk_indices = _indexer_tnd_packed(
+            q,
+            k,
+            weights,
+            seq_ctx,
+            cu_seq_lens,
+            query_len,
+            kv_len,
+            topk,
+            index_head_dim,
+        )
+    else:
+        topk_indices = _indexer_bsnd_single(q, k, weights, seq_ctx, query_len, kv_len, topk)
+    # Both paths return int32 [S, 1, K]: indices are bounded by the global
+    # kv_len (< 2**31), every consumer (ring remap, _global_to_local_indices,
+    # npu_sparse_flash_attention[_grad]) is dtype-following, and the kernel
+    # takes int32.
+    return _pack_rows_span_dense(topk_indices)
 
 
 # ---------------------------------------------------------------------------
@@ -204,3 +251,271 @@ def _compute_prefix_extended_kv_slice(
     cu_q = torch.tensor(rank_cu_q, dtype=torch.int32, device=device)
     cu_kv = torch.tensor(rank_cu_kv, dtype=torch.int32, device=device)
     return cu_q, cu_kv, kv_start, kv_end
+
+
+def _pack_rows_span_dense(topk_indices: torch.Tensor) -> torch.Tensor:
+    """Stable-pack each row: valid indices first in selection order, -1 last.
+
+    Turns the fused kernel's -1-padded rectangle -- pads may sit at arbitrary
+    slots inside the causal read span -- into the span-dense packed layout the
+    sparse_mode=3 kernels require (see the module docstring): after the pack,
+    slots ``[0, v)`` hold the row's distinct valid tokens and slots ``[v, K)``
+    hold -1, where ``v = min(span_len, K)``. For short rows (``span_len < K``)
+    every span token is a valid kernel candidate, so ``v`` equals the read span
+    and the row is dense exactly where the kernel reads. Pure permutation: the
+    valid set per row is unchanged, and no duplicate is introduced (the
+    kernel's top-k of distinct per-segment candidates maps to distinct globals
+    in ``_local_to_global_indices``).
+
+    The pack is ALWAYS required -- never skippable by segment-length metadata:
+    the first query of every segment has ``span_len = 1 < K``, so some -1
+    padding exists in every pack.
+
+    Args:
+        topk_indices (Tensor): ``[S, 1, K]`` int32 rows; -1 marks an unused
+            slot, other entries are global KV indices.
+
+    Returns:
+        Tensor: same shape/dtype; each row packed so that valid entries keep
+        the kernel's selection order and -1 trails.
+    """
+    # Cumsum+scatter pack (no sort): the k-th valid entry of a row targets slot
+    # k-1, so a single scatter restores selection order; invalid entries all
+    # target the last slot where their value (-1) is already the wanted output,
+    # making the colliding writes deterministic. Bitwise identical to the
+    # stable-argsort formulation and ~4.5x faster at 16K-row packs (the sort's
+    # int64 order tensor is also avoided).
+    valid = topk_indices >= 0
+    width = topk_indices.shape[-1]
+    dest = valid.cumsum(-1) - 1
+    dest = dest.masked_fill(~valid, width - 1)
+    return torch.full_like(topk_indices, -1).scatter(-1, dest, topk_indices)
+
+
+def _local_to_global_indices(
+    topk_indices: torch.Tensor,
+    cu_seq_q_local: torch.Tensor,
+    cu_seq_k_local: torch.Tensor,
+    kv_slice_offset: int,
+    query_len: int,
+    device: torch.device,
+) -> torch.Tensor:
+    """Convert per-segment local indices to global indices.
+
+    Both V1 and V2 kernels return per-segment local indices (each segment
+    starts from 0). This function converts them to global indices via::
+
+        global = local + kv_seg_start + kv_slice_offset
+
+    where ``kv_seg_start`` is the KV segment's start in the local KV slice
+    (from ``cu_seq_k_local[:-1]``), and ``kv_slice_offset`` is the global
+    offset of the KV slice (``kv_start`` for SP>1, 0 for SP=1).
+    """
+    kv_seg_starts = cu_seq_k_local[:-1]
+    q_positions = torch.arange(query_len, device=device)
+    seg_idx = torch.searchsorted(cu_seq_q_local[1:], q_positions, right=True)
+    seg_offsets = kv_seg_starts[seg_idx] + kv_slice_offset
+
+    topk_indices = topk_indices.squeeze(1)  # [S, K]
+    valid = topk_indices >= 0
+    topk_indices = torch.where(valid, topk_indices + seg_offsets[:, None], topk_indices)
+    return topk_indices.unsqueeze(1)  # [S, 1, K]
+
+
+def _apply_packed_causal_mask(
+    topk_indices: torch.Tensor,
+    seq_ctx: SequenceContext,
+    query_len: int,
+    kv_len: int,
+    device: torch.device,
+) -> torch.Tensor:
+    """Clamp kernel selections to the query's causal read span, filling -1.
+
+    Defensive pass, currently a no-op: the lightning indexer's ``sparse_mode=3``
+    selections are span-strict on the shipped CANN build (0/176 rows carry a
+    selection outside ``[seg_start, query position]`` on the property-test
+    geometry, measured). It is kept because the strictness is a kernel-version
+    property this contract cannot verify at runtime: a future build that
+    selects past the span would otherwise leave out-of-range indices inside
+    the packed rows, and the SFA backward would read past the span (AICORE
+    exception). The clamp makes the pipeline independent of that behavior.
+
+    Sets indices to -1 for KV positions beyond the query's causal range
+    (query at global position ``p`` can only attend to ``[seg_start, p+1)``).
+    """
+    starts, ends = seq_ctx.packed_causal_query_ranges(query_len, device)
+    safe = topk_indices.clamp(min=0, max=kv_len - 1)
+    # Broadcast range check: valid[q,j] = starts[q] <= safe[q,j] < ends[q].
+    # Avoids building a [query_len, kv_len] bool mask and gathering over it.
+    valid = (safe >= starts[:, None, None]) & (safe < ends[:, None, None])
+    # Arithmetic fill (not masked_fill): valid slot -> topk_indices, invalid -> -1.
+    # Keep the fill in the indices' own dtype (int32); index values are
+    # bounded by kv_len so the products stay representable.
+    fill = valid.to(topk_indices.dtype)
+    return topk_indices * fill - (~valid).to(topk_indices.dtype)
+
+
+# ---------------------------------------------------------------------------
+# Single-sequence path (BSND)
+# ---------------------------------------------------------------------------
+
+
+def _indexer_bsnd_single(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    weights: torch.Tensor,
+    seq_ctx: SequenceContext,
+    query_len: int,
+    kv_len: int,
+    topk: int,
+) -> torch.Tensor:
+    """Single-sequence, SP=1: BSND layout, sparse_mode=3 handles causal.
+
+    The kernel expects the weights pre-scaled by ``Di**-0.5`` on top of the
+    caller's ``Ni**-0.5`` (same contract as the TND paths). Top-k selection is
+    invariant to this positive rescaling, but keep both paths consistent so no
+    consumer can ever observe the unscaled variant.
+    """
+    q_bsnd = q.contiguous().to(torch.bfloat16)
+    k_bsnd = k.unsqueeze(2).contiguous().to(torch.bfloat16)
+    w_bsnd = (weights * (q.shape[-1] ** -0.5)).contiguous().to(torch.bfloat16)
+
+    import torch_npu
+
+    # return_value=False still returns a (indices, empty-values) tuple -- the
+    # values tensor is simply not computed/filled.
+    topk_indices, _ = torch_npu.npu_lightning_indexer(
+        q_bsnd,
+        k_bsnd,
+        w_bsnd,
+        layout_query="BSND",
+        layout_key="BSND",
+        sparse_count=topk,
+        sparse_mode=3,
+        return_value=False,
+    )
+    # Same loose-span behavior as the TND kernel: clamp to the read span.
+    topk_indices = topk_indices.squeeze(0).to(torch.int32)  # [S, 1, K]
+    return _apply_packed_causal_mask(topk_indices, seq_ctx, query_len, kv_len, q.device)
+
+
+# ---------------------------------------------------------------------------
+# Packed multi-sequence path (TND)
+# ---------------------------------------------------------------------------
+
+
+def _indexer_tnd_packed(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    weights: torch.Tensor,
+    seq_ctx: SequenceContext,
+    cu_seq_lens: torch.Tensor,
+    query_len: int,
+    kv_len: int,
+    topk: int,
+    index_head_dim: int,
+) -> torch.Tensor:
+    """Packed multi-sequence: TND layout + cu_seq_lens.
+
+    SP=1: V1 ``npu_lightning_indexer`` with global KV and global cu_seq_lens.
+    SP>1: V2 ``cann_ops_transformer.lightning_indexer`` with prefix-extended
+          KV slice and asymmetric cu_seq_q / cu_seq_kv (same segment count,
+          different per-segment lengths -- V2 supports this natively).
+    """
+    device = q.device
+    shard_start = getattr(seq_ctx, "_shard_start", 0)
+
+    # BSND → TND: [1, S, N, D] → [S, N, D]
+    q_tnd = q.squeeze(0).contiguous().to(torch.bfloat16)  # [S, Ni, Di]
+    # V2 requires float32 weights; V1 also accepts float32
+    w_tnd = (weights.squeeze(0) * (index_head_dim**-0.5)).contiguous().to(torch.float32)
+
+    is_sp1, cu_seq_q_global, slice_meta = get_sp_mode_and_slice(
+        seq_ctx, shard_start, query_len, device, _compute_prefix_extended_kv_slice
+    )
+
+    if is_sp1:
+        # ── SP=1: V1 kernel with global KV ──
+        k_tnd = k.squeeze(0).unsqueeze(1).contiguous().to(torch.bfloat16)
+        cu_seq_q_local = cu_seq_q_global
+        cu_seq_k_local = seq_ctx.cu_seq_lens_k_on(device).to(torch.int32)
+        kv_slice_offset = 0
+
+        import torch_npu
+
+        topk_indices, _ = torch_npu.npu_lightning_indexer(
+            q_tnd,
+            k_tnd,
+            w_tnd,
+            actual_seq_lengths_query=cu_seq_q_local,
+            actual_seq_lengths_key=cu_seq_k_local,
+            layout_query="TND",
+            layout_key="TND",
+            sparse_count=topk,
+            sparse_mode=3,
+            return_value=False,
+        )
+    else:
+        # ── SP>1: V2 kernel with prefix-extended KV slice ──
+        from cann_ops_transformer.ops import lightning_indexer as _li_v2
+        from cann_ops_transformer.ops import lightning_indexer_metadata as _li_v2_meta
+
+        assert slice_meta is not None
+        cu_seq_q_local, cu_seq_k_local, kv_start, kv_end = slice_meta
+
+        # Slice KV to [kv_start, kv_end] -- may be wider than [shard_start, shard_end]
+        k_tnd = k.squeeze(0)[kv_start:kv_end].unsqueeze(1).contiguous().to(torch.bfloat16)
+        kv_slice_offset = kv_start
+
+        meta = _li_v2_meta(
+            num_heads_q=q.shape[2],
+            num_heads_k=1,
+            head_dim=index_head_dim,
+            topk=topk,
+            cu_seqlens_q=cu_seq_q_local,
+            cu_seqlens_k=cu_seq_k_local,
+            batch_size=cu_seq_q_local.numel() - 1,
+            max_seqlen_q=query_len,
+            max_seqlen_k=kv_end - kv_start,
+            layout_q="TND",
+            layout_k="TND",
+            mask_mode=3,
+            cmp_ratio=1,
+        )
+        topk_indices, _ = _li_v2(
+            q_tnd,
+            k_tnd,
+            w_tnd,
+            topk,
+            cu_seqlens_q=cu_seq_q_local,
+            cu_seqlens_k=cu_seq_k_local,
+            metadata=meta,
+            max_seqlen_q=query_len,
+            layout_q="TND",
+            layout_k="TND",
+            mask_mode=3,
+            cmp_ratio=1,
+            return_value=0,
+        )
+
+    # ── Common: per-segment local → global indices ──
+    # Stay in the kernel's native int32: every value is bounded by the
+    # global kv_len and the returned cache dtype is int32 anyway.
+    topk_indices = topk_indices.to(torch.int32)
+    topk_indices = _local_to_global_indices(
+        topk_indices,
+        cu_seq_q_local,
+        cu_seq_k_local,
+        kv_slice_offset,
+        query_len,
+        device,
+    )
+    # Clamp to the read span (the kernel's sparse_mode=3 does NOT strictly
+    # clip per-query spans -- see _apply_packed_causal_mask).
+    return _apply_packed_causal_mask(
+        topk_indices,
+        seq_ctx,
+        query_len,
+        kv_len,
+        device,
+    )
