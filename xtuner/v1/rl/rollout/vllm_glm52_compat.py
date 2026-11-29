@@ -60,9 +60,9 @@ def apply_engine_env(env: dict[str, str]) -> None:
     environment from that dict explicitly, so launch-shell exports never reach them. Two
     overrides, both vllm_ascend-specific:
 
-    - Clear ``PYTORCH_NPU_ALLOC_CONF``: the job env sets ``expandable_segments:True``
-      globally, but vllm_ascend's sleep mode uses CaMemAllocator, which forbids
-      expandable segments (camem.py).
+    - Override ``PYTORCH_NPU_ALLOC_CONF`` to ``expandable_segments:False``: vllm_ascend's
+      sleep mode uses CaMemAllocator, which forbids expandable segments (camem.py) — and the
+      value must stay non-empty (see the comment in the function body).
     - Drop ``VLLM_VERSION``: vllm_ascend's ``vllm_version_is()`` consumes it to select
       version-specific code paths, so a spoofed version selects the wrong ones. Note: Ray
       merges runtime ``env_vars`` on top of the inherited process environment, so a launch
@@ -79,7 +79,12 @@ def apply_engine_env(env: dict[str, str]) -> None:
             ``ray_runtime_env``; mutated in place.
     """
     env.pop("VLLM_VERSION", None)
-    env["PYTORCH_NPU_ALLOC_CONF"] = ""
+    # Do NOT set this to an empty string: an empty PYTORCH_NPU_ALLOC_CONF injected through
+    # the ray runtime env silently breaks torch_npu's MemPool pluggable-allocator routing
+    # (CaMem sleep then offloads 0/0 allocations and frees ~0 bytes -> trainer onload OOM,
+    # run130-132). expandable_segments:False keeps CaMem's constructor assert happy while
+    # routing stays alive.
+    env["PYTORCH_NPU_ALLOC_CONF"] = "expandable_segments:False"
     # Propagate the gate itself to the engine worker processes.
     env[GLM52_COMPAT_ENV] = "1"
 
