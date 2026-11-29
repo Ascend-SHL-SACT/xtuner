@@ -9,7 +9,14 @@ import ray
 import requests
 import torch
 from vllm.entrypoints.openai.api_server import run_server
-from vllm.entrypoints.openai.cli_args import make_arg_parser, validate_parsed_serve_args
+
+
+try:
+    # vllm < 0.30
+    from vllm.entrypoints.openai.cli_args import make_arg_parser, validate_parsed_serve_args
+except ImportError:
+    # vllm >= 0.30 moved the serve CLI args into the launchers package.
+    from vllm.entrypoints.launchers.cli_args import make_arg_parser, validate_parsed_serve_args
 
 
 try:
@@ -575,5 +582,13 @@ if glm52_compat_enabled():
     # generate with rollout_state, Ray validated against the stub and raised
     # "missing a required argument: 'input_ids'"). Remove them at import time so the
     # base RolloutWorker.generate template signature is what Ray sees.
-    del vLLMWorker.generate
-    del vLLMWorker.get_logprobs
+    # Some branches drop the generate stub entirely; ray 2.56's ActorClass __getattr__
+    # also resolves inherited base methods, so hasattr() returns True even when the
+    # stub is absent from the class dict — only an absent stub's delattr raises.
+    for _stub_name in ("generate", "get_logprobs"):
+        try:
+            delattr(vLLMWorker, _stub_name)
+        except AttributeError:
+            # Stub absent from this class: the base RolloutWorker.generate template
+            # signature is already what Ray sees.
+            pass
