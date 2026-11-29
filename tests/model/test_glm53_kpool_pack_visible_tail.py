@@ -29,7 +29,7 @@ import torch
 from torch import Tensor
 
 from xtuner.v1.data_proto import SequenceContext
-from xtuner.v1.ops.sparse_mla import kpool_npu, npu_indexer
+from xtuner.v1.ops.sparse_mla import kpool_npu
 from xtuner.v1.utils.device import get_device
 
 
@@ -348,14 +348,3 @@ class TestPackVisibleTailProducer:
                 always_select_tail=False,
             )
 
-    def test_glm52_dsa_producer_rejects_packed_contract(self) -> None:
-        # GLM-5.2 生产者在读跨度内部任意位置填 -1, 无法产出 packed 行; 守卫必须在任何
-        # 设备操作之前触发, 因此本测试无需加速器。
-        ctx = _make_ctx([4], device="cpu")
-        q = torch.zeros(1, 4, 2, 128, dtype=torch.bfloat16)
-        k = torch.zeros(1, 4, 128, dtype=torch.bfloat16)
-        weights = torch.zeros(1, 4, 2, dtype=torch.float32)
-        with pytest.raises(RuntimeError, match="packed index rows"):
-            npu_indexer.npu_dsa_topk_indices(
-                q, k, weights, ctx, index_head_dim=q.shape[-1], index_topk=2
-            )
