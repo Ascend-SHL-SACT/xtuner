@@ -13,15 +13,21 @@ The qwen tree reaches the kernel through ``torch.ops.npu.npu_causal_conv1d{,_bwd
 this box's fla_npu wheel does not register that legacy path, so the calls are
 mapped to the wheel's public direct APIs ``npu_causal_conv1d_fn`` /
 ``npu_causal_conv1d_bwd`` -- the same Ascend C kernel with the same parameter
-semantics (probe-verified: fwd bit-exact vs eager, bwd at bf16 noise level).
+semantics (measured: fwd within 1-2 bf16 ulp of the fp32 eager chain, bwd
+matching the eager autograd at bf16 noise level).
 
-Backward engines (in preference order): a triton tile kernel (``XTUNER_GLM53_CONV_BWD``
-default), the vectorised eager shift-MAD path, and the fla_npu Ascend C bwd op.
-The Ascend C bwd kernel degrades ~8x with segment count (1.7ms at 1 segment ->
-15ms at the production ~1500 segments, 55 GFLOPS); the triton kernel is
-segment-count insensitive, streams the row window once and reduces the fp32
-partial ``dw`` in a second small sum, with a tile-sized footprint instead of
-the eager path's four full-row temporaries.
+Backward engines: the fla_npu Ascend C bwd op (``XTUNER_NPU_CONV_BWD=fla_npu``,
+the launch default) is the production engine -- measured fastest at every layout
+tried at the production width (fwd+bwd 2.8ms at 1 segment, 3.0ms at 94 packed
+segments, 5.3ms at 1500 segments; its segment-count degradation is ~1.9x, still
+ahead of the tile kernel everywhere; its forward output matches the tile
+kernel's element for element, dx differs on ~0.004% of elements and dw within
+1 bf16 ulp). The triton tile kernel (``XTUNER_NPU_CONV_BWD=triton``, opt-in as
+the explicit fallback and parity reference for the AscendC bwd op) is
+segment-count insensitive (5.2 -> 6.1ms over the same layouts), streams the row
+window once and reduces the fp32 partial ``dw`` in a second small sum, with a
+tile-sized footprint instead of the eager path's four full-row temporaries. The
+third engine, the vectorised eager shift-MAD path, is the in-repo reference.
 """
 
 from __future__ import annotations
@@ -48,10 +54,13 @@ __all__ = ["causal_conv1d_ascendc"]
 # The Ascend C kernel caps the width at 4 (causal_conv1d_common.h MAX_WIDTH).
 _MAX_WIDTH = 4
 
-# Backward engine: "triton" (tile kernel, default), "eager" (vectorised
-# shift-MAD ops) or "fla_npu"/"fla"/"tbe"/"0"/"off" (the Ascend C kernel).
-_CONV_BWD = os.environ.get("XTUNER_GLM53_CONV_BWD", "triton").lower()
-_CONV_BWD_TRITON = _TRITON_IMPORT_OK and _CONV_BWD in ("", "triton")
+# Backward engine: "fla_npu"/"fla"/"tbe"/"0"/"off" select the Ascend C kernel
+# (default -- measured fastest at every layout; out element-identical to the tile
+# kernel, dx on ~0.004% of elements and dw within 1 bf16 ulp differ); "triton"
+# (tile kernel) or "eager" (vectorised shift-MAD ops) opt back into the in-repo
+# paths as the explicit fallback and parity referencing.
+_CONV_BWD = (os.environ.get("XTUNER_NPU_CONV_BWD") or "fla_npu").lower()
+_CONV_BWD_TRITON = _TRITON_IMPORT_OK and _CONV_BWD == "triton"
 # Non-fla vectorised path master switch (covers both triton and eager).
 _CONV_BWD_EAGER = _CONV_BWD not in ("fla_npu", "fla", "tbe", "0", "off")
 

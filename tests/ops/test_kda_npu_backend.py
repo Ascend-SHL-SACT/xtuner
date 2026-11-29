@@ -39,6 +39,7 @@ from xtuner.v1.ops.kda import get_causal_conv1d_fn, get_chunk_kda_fn, get_fused_
 from xtuner.v1.ops.kda.npu_backend import (
     FusedRMSNormGated,
     ShortConvolution,
+    _chunk_kda_generic_eager,
     causal_conv1d,
     chunk_kda,
     fused_kda_gate,
@@ -805,3 +806,66 @@ class TestGetterDispatch:
         assert get_chunk_kda_fn() is npu_backend.chunk_kda
         assert get_fused_kda_gate_fn() is npu_backend.fused_kda_gate
         assert get_causal_conv1d_fn() is npu_backend.causal_conv1d
+
+
+class TestChunkForceEagerGate:
+    """XTUNER_KDA_CHUNK_FORCE_EAGER (module constant): on forces the fp32 torch chunk
+    face at servable shapes, off keeps the AscendC kernel. The env is read once at
+    import; tests patch the module attribute instead."""
+
+    def _servable(self, device: str = "npu", seq_len: int = 96, heads: int = 2, seed: int = 3):
+        ins = _make_kda_inputs(device, seq_len, heads, seed)
+        gate = fused_kda_gate(ins["g_raw"], ins["A_log"], dt_bias=ins["dt_bias"], lower_bound=-5.0)
+        return ins, gate
+
+    @pytest.mark.gpu
+    @requires_npu
+    def test_gate_on_routes_to_generic_eager_bitwise(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        ins, gate = self._servable()
+        ref = _chunk_kda_generic_eager(
+            ins["q"],
+            ins["k"],
+            ins["v"],
+            gate,
+            ins["beta"],
+            ins["A_log"],
+            ins["dt_bias"],
+            128**-0.5,
+            use_qk_l2norm=True,
+            safe_gate=True,
+            lower_bound=-5.0,
+            cu_seqlens=None,
+        )
+        monkeypatch.setattr(npu_backend, "_KDA_CHUNK_FORCE_EAGER", True)
+        o, _ = chunk_kda(
+            q=ins["q"],
+            k=ins["k"],
+            v=ins["v"],
+            g=gate,
+            beta=ins["beta"],
+            scale=128**-0.5,
+            safe_gate=True,
+            use_qk_l2norm_in_kernel=True,
+        )
+        assert torch.equal(o, ref)
+
+    @pytest.mark.gpu
+    @requires_npu
+    def test_gate_off_takes_ascendc(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        def _forbid_ascendc(*_args, **_kwargs):
+            raise AssertionError("ascendc path taken with the gate off")
+
+        ins, gate = self._servable()
+        monkeypatch.setattr(npu_backend, "_KDA_CHUNK_FORCE_EAGER", False)
+        monkeypatch.setattr("xtuner.v1.ops.kda.kda_op.chunk_kda_fla_npu", _forbid_ascendc)
+        with pytest.raises(AssertionError, match="ascendc"):
+            chunk_kda(
+                q=ins["q"],
+                k=ins["k"],
+                v=ins["v"],
+                g=gate,
+                beta=ins["beta"],
+                scale=128**-0.5,
+                safe_gate=True,
+                use_qk_l2norm_in_kernel=True,
+            )
