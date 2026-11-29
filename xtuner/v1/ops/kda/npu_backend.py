@@ -49,6 +49,10 @@ __all__ = [
 
 _BACKEND_ENV = "XTUNER_KDA_BACKEND"
 
+# Debug/A-B switch: XTUNER_KDA_CHUNK_FORCE_EAGER=1 forces the fp32 torch chunk face even at
+# servable shapes (face-alignment arms, small-memory replays); never for production.
+_KDA_CHUNK_FORCE_EAGER = os.environ.get("XTUNER_KDA_CHUNK_FORCE_EAGER", "0") == "1"
+
 
 class _GateBundle(TypedDict):
     g_raw: torch.Tensor
@@ -146,9 +150,9 @@ def _chunk_kda_generic_eager(
     cu_seqlens: torch.Tensor | list[int] | None,
 ) -> torch.Tensor:
     # Fallback for shapes/dtypes the fla_npu Ascend C kernels reject (fp32 activations, head
-    # dim != 128: small parity-test geometries). Same math as `kda_op.chunk_kda_eager` minus
-    # its 30B-geometry validation -- the chunk scan helper is imported, not duplicated, so this
-    # path shares the bitwise-validated reference math.
+    # dim != 128: small parity-test geometries). Same math as the shared ``kda_op`` chunk-scan
+    # core (``_chunk_kda_core``) used by the reference path -- the scan helper is imported,
+    # not duplicated, so this path shares the bitwise-validated reference math.
     from .kda_op import CHUNK_SIZE, _as_cu_list, _chunk_kda_core, _kda_gate, _l2norm_eager
 
     if scale is None:
@@ -193,6 +197,7 @@ def _chunk_kda_core(
         and q.dtype in (torch.float16, torch.bfloat16)
         and q.shape[-1] == 128
         and v.shape[-1] == 128
+        and not _KDA_CHUNK_FORCE_EAGER
     )
     if use_ascendc:
         o = chunk_kda_fla_npu(
@@ -433,7 +438,7 @@ def rms_norm_gated(
     ``torch_npu.npu_rms_norm`` in two dtype regimes selected by ``XTUNER_NPU_FUSED_GATED_NORM``
     (default on) -- the bf16 regime keeps the activation in bf16 in and out of the kernel with
     fp32 gamma/rstd inside, and the fp32 regime (env ``0``) matches the MindSpeed reference
-    bit-for-bit. Elsewhere a strict fp32 eager norm runs.
+    within 1e-6 on the CPU parity suite (not bitwise). Elsewhere a strict fp32 eager norm runs.
 
     Args:
         x (torch.Tensor): Input of shape ``[..., D]``.
