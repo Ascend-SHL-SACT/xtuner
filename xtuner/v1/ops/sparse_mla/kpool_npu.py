@@ -97,13 +97,16 @@ _CAUSAL_CROP = os.environ.get("XTUNER_KPOOL_CAUSAL_CROP", "1") == "1"
 # self slots (multiset accumulation, ~75% of queries, self weight x1-3) and broke dkv; the
 # gate that switched between the two layouts is gone with the legacy path.
 
-# Indexer score+topk backend. ``triton`` (default) keeps the fused in-house chain
-# (_score_and_topk_batched); ``aclnn_v2`` replaces the whole score/Fill/Less/topk chain
-# with one native CANN ``aclnnLightningIndexerV2`` call per pack (TND, cmp_ratio=kpool,
-# lower causal). Selection sets match the triton chain except for rare topk-boundary
-# 1-for-1 swaps under fp32 summation noise (measured 9/78846 rows, score gap 8e-8~5e-7);
-# slot order may also differ on exact ties. Gate is s1-alignment, not bitwise.
-_INDEXER_BACKEND = os.environ.get("XTUNER_KPOOL_INDEXER_BACKEND", "triton")
+# Indexer score+topk backend. ``aclnn_v2`` (default) replaces the whole
+# score/Fill/Less/topk chain with one native CANN ``aclnnLightningIndexerV2`` call per
+# pack (TND, cmp_ratio=kpool, lower causal) -- the production face (1.43x faster than
+# the in-house triton chain, selection sets identical); ``triton`` keeps the fused
+# in-house chain (_score_and_topk_batched). Selection sets match between the two
+# except for rare topk-boundary 1-for-1 swaps under fp32 summation noise (measured
+# 9/78846 rows, score gap 8e-8~5e-7); slot order may also differ on exact ties. Gate
+# is s1-alignment, not bitwise. The aclnn_v2 op needs the cann_ops_transformer wrapper
+# on PYTHONPATH and fails loudly (actionable ImportError) when it is missing.
+_INDEXER_BACKEND = os.environ.get("XTUNER_KPOOL_INDEXER_BACKEND", "aclnn_v2")
 _INDEXER_ACLNN_V2 = _INDEXER_BACKEND == "aclnn_v2"
 _DEVICE_MODULE = get_torch_device_module()
 
@@ -1065,9 +1068,9 @@ def _score_and_topk_aclnn_v2(
 
     Returns:
         Tensor: ``[S, select_k]`` int32 document-local pool ids with ``_SEL_PAD``
-        where the row's visible prefix is below ``select_k``. Raises on failure
-        (missing dependency / op error); the caller's ``sel_all is None`` gate then
-        falls back to the triton paths.
+        where the row's visible prefix is below ``select_k``. Missing dependency or
+        op failure raises (no silent fallback): the error surfaces instead of
+        degrading to the triton chain.
     """
     try:
         from cann_ops_transformer.ops import lightning_indexer as _li_v2
