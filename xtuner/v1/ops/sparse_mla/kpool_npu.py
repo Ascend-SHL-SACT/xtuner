@@ -58,7 +58,7 @@ from xtuner.v1.ops.comm import gather_for_sequence_parallel
 from xtuner.v1.utils import get_torch_device_module
 
 from . import kpool
-from .kpool import _visible_tail_tokens, build_pool_index, build_pools
+from .kpool import _doc_pool_layout, _visible_tail_tokens, build_pool_index, build_pools
 from .sequence_parallel_indexer import get_indexer_sp_partition, redistribute_indexer_queries
 
 
@@ -205,6 +205,48 @@ _KPOOL_META_CACHE: weakref.WeakKeyDictionary[
 _POOL_INDEX_CACHE: weakref.WeakKeyDictionary[SequenceContext, dict[tuple[int, int, torch.device], Tensor]] = (
     weakref.WeakKeyDictionary()
 )
+
+# Boundary-band rows (prefix == select_k, non-empty tail) per shard: derived purely from
+# seq_ctx metadata, so the set is pack-constant -- computed once per pack and cached
+# (same lifecycle as _POOL_INDEX_CACHE). torch.nonzero() synchronizes the stream (its
+# output shape is data-dependent); keeping the call once-per-pack instead of once-per
+# indexer invocation avoids a host-sync park on every layer's deep launch queue.
+_BNDBAND_CACHE: weakref.WeakKeyDictionary[SequenceContext, dict[tuple[int, int, int, int, torch.device], Tensor]] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _cached_boundary_rows(seq_ctx: SequenceContext, score_len: int, select_k: int, index_kpool: int,
+                          device: torch.device, shard_start: int) -> Tensor:
+    """Boundary-band row indices for one shard: rows whose visible prefix equals select_k
+    with a non-empty tail (kpool-1 rows per document). Cached per pack.
+    """
+
+    key = (select_k, score_len, int(shard_start), int(index_kpool), torch.device(device))
+    ctx_cache = _BNDBAND_CACHE.get(seq_ctx)
+    if ctx_cache is None:
+        ctx_cache = {}
+        _BNDBAND_CACHE[seq_ctx] = ctx_cache
+    hit = ctx_cache.get(key)
+    if hit is not None:
+        return hit
+    row_prefix, row_doc_start, _slot_offsets, _prefix_host = _expand_meta(
+        seq_ctx, score_len, index_kpool, device, shard_start=shard_start
+    )
+    p1 = shard_start + torch.arange(score_len, device=device, dtype=torch.int64) - row_doc_start.long() + 1
+    rows = ((row_prefix == select_k) & (p1 % index_kpool != 0)).nonzero().flatten()
+    # Per-row doc pool base from the authoritative pool table layout: pools restart at
+    # every document boundary and the table numbers each document's pools including its
+    # incomplete trailing pool (_doc_pool_layout uses ceil), so the base is the
+    # exclusive cumsum of per-document pool counts -- NOT row_doc_start // kpool, which
+    # drifts by one pool per preceding document whose length is not a kpool multiple.
+    cu = seq_ctx.cu_seq_lens_q.to(device=device, dtype=torch.int64)
+    _num_pools_per_doc, doc_pool_start = _doc_pool_layout(cu, index_kpool)
+    row_tok = torch.arange(score_len, device=device, dtype=torch.int64) + shard_start
+    doc_of_row = torch.searchsorted(cu, row_tok, right=True) - 1
+    row_pool_base = doc_pool_start[doc_of_row.clamp_min(0)].to(torch.int64)
+    ctx_cache[key] = (rows, row_pool_base[rows])
+    return ctx_cache[key]
 
 
 def pack_visible_tail_into(
@@ -565,6 +607,33 @@ def npu_kpool_topk_indices(
                     )
                     selected = index_scores.topk(min(select_k, num_pools), dim=-1).indices
                     sel_all[row_lo:row_hi, : selected.shape[-1]] = selected
+
+        # Boundary-band policy parity with MindSpeed-MM's pack_visible_tail: rows whose
+        # visible prefix equals select_k AND whose incomplete tail is non-empty lose
+        # `tail` slots to the packed tail in pack_visible_tail_into. The aclnn_v2 dense
+        # fill emits those rows' columns in ascending pool-id order, so truncation would
+        # drop the MOST RECENT pool; every topk-based producer (batched, legacy
+        # per-segment, MindSpeed-MM's torch.topk) truncates a score-ordered row and drops
+        # the LOWEST-SCORING pool. Re-score these kpool-1 rows per document against
+        # prefix pools and reorder their columns score-descending -- the set is untouched
+        # (all columns valid), so the pack truncation drops exactly the token
+        # MindSpeed-MM drops. Scoring is a few rows per document; negligible next to the
+        # op calls. The einsum pair deliberately mirrors the reference faces' fp32 math
+        # (not _score_pools' shared-pool-shape contract, which per-row doc pool slices
+        # do not fit) so the dropped token matches the MSMM arm exactly.
+        bnd_rows, bnd_pool_base = _cached_boundary_rows(
+            seq_ctx, score_len, select_k, index_kpool, device,
+            score_shard_start if score_shard_start is not None else int(seq_ctx.shard_start),
+        )
+        if bnd_rows.numel():
+            cols = torch.arange(select_k, device=device)
+            pool_g = pool_key[bnd_pool_base.unsqueeze(-1) + cols]  # [R, select_k, D]
+            sc = torch.relu(
+                torch.einsum("rhd,rpd->rhp", q_local[bnd_rows].float(), pool_g.float())
+                * (index_head_dim**-0.5)
+            )
+            idx_sc = torch.einsum("rhp,rh->rp", sc, w_all_f[bnd_rows])
+            sel_all[bnd_rows] = idx_sc.topk(select_k, dim=-1).indices.to(torch.int32)
 
         if partition is not None:
             # Ship the selected pool ids back to the attention owner; column ids are
