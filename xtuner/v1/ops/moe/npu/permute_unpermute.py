@@ -29,6 +29,7 @@ def npu_token_unpermute(
 ) -> torch.Tensor:
     from torch_npu import npu_moe_token_unpermute
 
-    if probs is not None:
-        probs = probs.to(torch.bfloat16)
+    # probs reach the vendor kernel in the caller's dtype (fp32 router weights): the
+    # kernel's multiply/accumulate then matches the fp32-multiply reference bitwise
+    # (tests/ops/test_moe_permute_reference.py).
     return npu_moe_token_unpermute(input_act, row_id_map, probs=probs)

@@ -1,3 +1,4 @@
+import os
 from functools import partial
 from typing import Callable
 
@@ -19,6 +20,13 @@ try:
     _NPU_AVAILABLE = torch.npu.is_available()  # type: ignore[attr-defined]
 except (ImportError, AttributeError):  # pragma: no cover - CPU-only environments
     _NPU_AVAILABLE = False
+
+# Face gate, resolved once at import (never on the hot path): ``XTUNER_MOE_GATED_ACT_FORCE_EAGER=1``
+# pins BOTH clamped-SwiGLU faces to their eager chains (the alignment-anchor faces) --
+# ``get_gated_act_fn``'s separate-projection triton kernel and the fused-projection
+# ``npu_clamped_swiglu_bitexact`` kernel -- the arm switch for training-level face A/Bs.
+# Unset keeps the production dispatch byte-identical.
+_GATED_ACT_FORCE_EAGER = os.environ.get("XTUNER_MOE_GATED_ACT_FORCE_EAGER", "0") == "1"
 
 
 def _fused_device_ok(t: torch.Tensor) -> bool:
@@ -567,7 +575,7 @@ def npu_clamped_swiglu_bitexact(fused_x: torch.Tensor, split_dim: int = -1, limi
         torch.Tensor: ``silu(clamp_max(gate, limit)) * clamp(up, -limit, limit)``
         of shape ``fused_x.shape[:-1] + (fused_x.shape[-1] // 2,)``.
     """
-    if _fused_layout_ok(fused_x, split_dim):
+    if _fused_layout_ok(fused_x, split_dim) and not _GATED_ACT_FORCE_EAGER:
         return _ClampedSwigluFusedFn.apply(fused_x, split_dim, limit)
     return native_clamped_swiglu(fused_x, split_dim=split_dim, limit=limit)
 
@@ -627,7 +635,7 @@ def get_gated_act_fn(hidden_act: str, swiglu_limit: float | None = None) -> Call
     act_fn = get_act_fn(hidden_act)
     if swiglu_limit is None:
         return lambda gate, up: act_fn(gate) * up
-    if hidden_act == "silu" and _NPU_AVAILABLE:
+    if hidden_act == "silu" and _NPU_AVAILABLE and not _GATED_ACT_FORCE_EAGER:
         # One fused triton kernel instead of the 4-op aclnn chain (Clamp x2 +
         # Silu + Mul); falls back to the eager chain whenever the pair fails
         # the fused gate (non-bf16, non-contiguous, C % 512 != 0).
