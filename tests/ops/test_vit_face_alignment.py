@@ -63,6 +63,9 @@ def _well_cond(arm, ref):
     thr = ref.abs().amax() * 1e-2
     well = ref.abs() > thr
     rel = d[well] / ref.abs()[well].clamp_min(1e-30)
+    if rel.numel() > 2_000_000:  # NPU torch.quantile caps at 16M elements
+        sel = torch.randint(0, rel.numel(), (2_000_000,), device=rel.device)
+        rel = rel[sel]
     bias = ((arm.double() - ref)[well] / ref.abs()[well].clamp_min(1e-30)).mean()
     bitwise = (arm.double() == ref).double().mean().item()
     return {"median": rel.median().item(), "p99": torch.quantile(rel.float(), 0.99).item(),

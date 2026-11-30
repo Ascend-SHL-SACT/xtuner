@@ -14,6 +14,8 @@ is scanned so no boundary row has exactly tied pool scores -- NPU topk order on 
 is not stable, which would make a strict token-level assertion flaky.
 """
 
+import os
+
 import pytest
 import torch
 
@@ -163,3 +165,14 @@ def test_cache_hit_returns_identical_rows():
     a = npu_kpool_topk_indices(q, k, gates, weights, ape, ctx, **kw)
     b = npu_kpool_topk_indices(q, k, gates, weights, ape, ctx, **kw)
     assert torch.equal(a, b)
+
+
+def test_default_backend_is_production_face():
+    """The in-code default backend must be the production face (aclnn_v2): a silent
+    revert to the slower in-house chain would otherwise not trip any test."""
+    if os.environ.get("XTUNER_KPOOL_INDEXER_BACKEND"):
+        pytest.skip("backend explicitly set via env; default not under test")
+    from xtuner.v1.ops.sparse_mla.kpool_npu import _INDEXER_ACLNN_V2, _INDEXER_BACKEND
+
+    assert _INDEXER_BACKEND == "aclnn_v2"
+    assert _INDEXER_ACLNN_V2 is True
