@@ -50,7 +50,6 @@ synchronous calls), not here.
 from __future__ import annotations
 
 import os
-import weakref
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
@@ -110,17 +109,17 @@ def cu_seqlens_arg(
 # when the parameter is already fp32 (the production path -- `fp32_keys_pattern` keeps
 # `A_log`/`dt_bias` out of FSDP's mixed-precision cast), `.float()` is the identity and the
 # derived tensor shares storage with the live parameter, so it can never go stale and stays
-# a re-entrant autograd node across microbatch backwards. The cache entry is still
-# revalidated against the live objects (a dead weakref means the id may have been recycled
-# -> rebuild) and their local versions. Copy-type derivations (bf16 `.float()`) are
-# deliberately never cached -- see `_cached_param_derived`.
+# a re-entrant autograd node across microbatch backwards. The cache entry is revalidated
+# against the live objects (identity), their local versions, and a storage match (data_ptr)
+# -> rebuild on any mismatch. Copy-type derivations (bf16 `.float()`) are deliberately
+# never cached -- see `_cached_param_derived`.
 #
 # The conv weight deliberately stays out of this cache too: it is bf16 and FSDP-sharded, and
 # `_version` is blind to FSDP2's unshard path (the optimizer writes the sharded local tensor
 # while the next forward refills the reused all-gather buffer without bumping its version),
 # so any cached derivation of that buffer could silently go stale. The weight is tiny
 # (~48KB) and its rebuild is two view ops (no copy, no compute), so recomputing is free.
-_PARAM_DERIVED_CACHE: dict[tuple[int, ...], tuple[tuple[weakref.ref, ...], tuple[int, ...], tuple[Any, ...]]] = {}
+_PARAM_DERIVED_CACHE: dict[tuple[int, ...], tuple[tuple[torch.Tensor, ...], tuple[int, ...], tuple[Any, ...]]] = {}
 _PARAM_DERIVED_CACHE_MAX = 512
 
 
@@ -131,8 +130,11 @@ def _cached_param_derived(
     key = tuple(id(p) for p in params)
     entry = _PARAM_DERIVED_CACHE.get(key) if PARAM_CACHE else None
     if entry is not None:
-        refs, versions, derived = entry
-        if all(ref() is p and materialize_full(p)._version == v for ref, p, v in zip(refs, params, versions)):
+        cached_params, versions, derived = entry
+        if all(
+            q is p and (m := materialize_full(p))._version == v and d.data_ptr() == m.data_ptr()
+            for q, p, v, d in zip(cached_params, params, versions, derived)
+        ):
             return derived
     derived = build()
     materialized = [materialize_full(p) for p in params]
@@ -158,8 +160,17 @@ def _cached_param_derived(
         return derived
     if len(_PARAM_DERIVED_CACHE) >= _PARAM_DERIVED_CACHE_MAX:
         _PARAM_DERIVED_CACHE.clear()
+    # Strong refs, not weakrefs: FSDP2's residency conversion moves sharded
+    # params through torch.utils.swap_tensors, which refuses a tensor carrying
+    # any live weakref ("Cannot swap t1 because it has weakref associated with
+    # it") -- a weakref guard here would deadlock every RL colocate onload.
+    # Staleness is guarded at lookup instead: identity, the materialized
+    # param's _version, and a data_ptr match (the derived alias must share the
+    # live storage -- this also invalidates after a device swap, where data_ptr
+    # necessarily differs). The cached param refs keep the (tiny) aliased
+    # storage alive, so a recycled id can never alias freed memory.
     _PARAM_DERIVED_CACHE[key] = (
-        tuple(weakref.ref(p) for p in params),
+        tuple(params),
         tuple(m._version for m in materialized),
         derived,
     )
@@ -167,7 +178,8 @@ def _cached_param_derived(
 
 
 def cached_gate_param(param: torch.Tensor) -> torch.Tensor:
-    """``materialize_full(param).float()`` with the param-derived cache applied.
+    """``materialize_full(param).float()`` with the param-derived cache
+    applied.
 
     Only the fp32 case (where ``.float()`` is the identity and the derived tensor aliases the
     live parameter storage) is cached, revalidated against the local tensor's ``_version``
