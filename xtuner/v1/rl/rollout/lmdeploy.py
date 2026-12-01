@@ -1,6 +1,7 @@
 import json
 import os
 from argparse import Namespace
+from dataclasses import fields
 from pathlib import Path
 from typing import Any, Dict, List, Mapping
 
@@ -11,6 +12,7 @@ from ray.util.placement_group import placement_group_table
 
 from transformers import AutoTokenizer
 from xtuner.v1.data_proto.rl_data import RolloutState, SampleParams
+from xtuner.v1.utils import get_logger
 
 from .rollout_topology import RolloutEngine, RolloutServerProcess, RolloutTopology
 from .worker import RolloutConfig, RolloutWorker
@@ -35,6 +37,29 @@ def _model_dir_declares_custom_code(model_path: str | Path) -> bool:
 
 SHARED_STORE = "shared_store"
 SHARED_STORE_NAMESPACE = "lmdeploy"
+
+
+def _build_ssm_prefix_cache_engine_config(config: RolloutConfig, engine_config_type: type) -> dict[str, Any]:
+    """Forward supported SSM options and warn about ignored settings."""
+    supported = {field.name for field in fields(engine_config_type) if field.init}
+    options = {
+        "prefill_save_alignment": config.prefill_save_alignment,
+        "prefill_save_last_only": config.prefill_save_last_only,
+        "prefix_cache_decode_save_first": config.prefix_cache_decode_save_first,
+        "prefix_cache_decode_state_interval": config.prefix_cache_decode_state_interval,
+        "prefix_cache_state_budget": config.prefix_cache_state_budget,
+    }
+    ssm_config = {}
+    ignored = []
+    for name, value in options.items():
+        if name in supported:
+            ssm_config[name] = value
+        else:
+            source = "explicit" if name in config.model_fields_set else "rollout default"
+            ignored.append(f"{name}={value!r} ({source})")
+    if ignored:
+        get_logger().warning(f"LMDeploy PyTorch ignored unsupported SSM prefix-cache options: {', '.join(ignored)}")
+    return ssm_config
 
 
 def run_lmdeploy_server_wrapper(lmdeploy_config_namespace: Namespace):
@@ -83,6 +108,13 @@ class LMDeployWorker(RolloutWorker):
             accelerator (str): The type of accelerator to use (e.g., "GPU").
                 Defaults to "GPU".
         """
+        from lmdeploy import GenerationConfig
+
+        self.supports_routed_experts_start_len = any(
+            field.name == "routed_experts_start_len" for field in fields(GenerationConfig)
+        )
+        if config.enable_return_routed_experts and not self.supports_routed_experts_start_len:
+            raise ValueError("R3 collection requires LMDeploy with GenerationConfig.routed_experts_start_len support")
         super().__init__(config, rank, master_addr, master_port, world_size, accelerator)
         self.server_func = run_lmdeploy_server_wrapper
         self.router_func_str = "lmdeploy.serve.proxy.proxy.proxy"
@@ -278,6 +310,9 @@ class LMDeployWorker(RolloutWorker):
                 )
             )
             payload.update(lmdeploy_sample_params)
+            start_len = self._get_routed_experts_start_len(rollout_state)
+            if start_len:
+                payload["routed_experts_start_len"] = start_len
         else:
             payload = {
                 "model": self.model_name,
@@ -434,6 +469,8 @@ class LMDeployWorker(RolloutWorker):
             extra_engine_config["max_prefill_token_num"] = self.config.max_prefill_token_num
         if backend == "pytorch" and self.config.enable_prefix_caching:
             extra_engine_config["enable_prefix_caching"] = True
+        if backend == "pytorch":
+            extra_engine_config.update(_build_ssm_prefix_cache_engine_config(self.config, PytorchEngineConfig))
 
         assert self.server_launch_spec is not None
         dp_rank = 0
