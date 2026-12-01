@@ -5,6 +5,7 @@ import pytest
 import torch
 from torch.nn import functional as F
 
+import xtuner.v1.module.decoder_layer.mhc as mhc_mod
 from xtuner.v1.float8.config import Float8Config, ScalingGranularity
 from xtuner.v1.model.moe.glm53.glm53 import Glm53TextMoEConfig
 from xtuner.v1.module.attention.kda import KDAConfig
@@ -67,7 +68,9 @@ class TestProjectionPrecision:
             if name.startswith("g_"):
                 assert parameter.grad is not None and torch.isfinite(parameter.grad).all()
 
-    def test_mhc_blocked_projection_matches_native_math(self):
+    def test_mhc_blocked_projection_matches_native_math(self, monkeypatch):
+        # CPU 参考面数学：显式钉进程设备路由为 cpu（进程级 latch 在 NPU 盒上默认 npu）。
+        monkeypatch.setattr(mhc_mod, "_MHC_FUSED_DEVICE", "cpu")
         torch.manual_seed(82)
         x = torch.randn(2, 131, 4, 17, requires_grad=True)
         fn = torch.randn(24, 68, requires_grad=True)

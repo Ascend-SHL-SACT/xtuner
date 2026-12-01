@@ -76,17 +76,18 @@ same fp32 master).
 ``post`` / ``comb`` /
 ``pre`` only need fold-consistent ``[B, S, ...]`` strides with a unit innermost
 axis -- both the fused sinkhorn outputs (``comb`` is a padded ``[.., HC, 8]``
-slice view) and the eager split views qualify; ``out`` / ``res`` / ``streams``
-must be contiguous.
+slice view) and the eager split views qualify; non-contiguous ``out`` / ``res`` /
+``streams`` are normalized in-op (a no-op copy on production tensors).
 
-Environment switches (eager fallbacks always available; the decoder layer wires
-them). Knob semantics for ``hc_post``: ``XTUNER_HC_POST_FUSED`` (module level)
+Environment switches (all formulation gates are evaluated at the module layer,
+``mhc.py``, which owns the eager faces; the ops entries below are pure fused).
+Knob semantics for ``hc_post``: ``XTUNER_MHC_POST_FUSED`` (module level)
 selects the formulation -- ``1`` routes through :func:`hc_combine` (fused
 triton, the default), ``0`` runs the eager broadcast chain directly; the two
 faces are bitwise-equal in the forward, so the escape exists for bisecting, not
-for a numerics difference. ``XTUNER_HC_COMBINE_FUSED`` only gates the kernel
-*inside* :func:`hc_combine` -- ``0`` (or a non-servable shape) falls back to
-the same fp32 broadcast chain inline.
+for a numerics difference. :func:`hc_combine` itself always runs the triton
+kernel (native arm aside); every other shape (any hc_mult / float dtype) rides
+the HC-generic faces, so ``=0`` is only for bisecting against the exact eager face.
 
 - ``XTUNER_MHC_NORM_LINEAR_FUSED`` (default 1 -- production runs the hi-lo
   fused kernel; ``0`` = the eager fp32 ``rms_norm`` + ``F.linear`` chain, the
@@ -99,9 +100,11 @@ the same fp32 broadcast chain inline.
   shapes fall back to the fused mix kernel with a one-shot print.
 
 - ``XTUNER_MHC_SINKHORN_FUSED`` (default 1; ``0`` = eager split-sinkhorn chain).
-- ``XTUNER_HC_COMBINE_FUSED`` / ``XTUNER_HC_COLLAPSE_FUSED`` (default 1; ``0`` = the
-  matmul-form / eager-sum fallbacks): :func:`hc_combine` / :func:`hc_collapse`.
-- ``XTUNER_HC_POST_FUSED`` (default 1; ``0`` = HEAD's broadcast-multiply ``hc_post``,
+- ``XTUNER_MHC_COLLAPSE_FUSED`` (default 1; ``0`` = the eager-sum fallback):
+  :func:`hc_collapse`.
+- ``XTUNER_MHC_COMBINE_BACKEND`` (default ``triton``; ``cann`` = the CANN
+  ``mhc_post`` op): the backend of the :func:`hc_combine` combine step.
+- ``XTUNER_MHC_POST_FUSED`` (default 1; ``0`` = HEAD's broadcast-multiply ``hc_post``,
   ~14 s/step slower at the 30B shape): the default is the matmul formulation, and the
   triton combine kernel sits on top of it (see :func:`hc_combine`).
 
@@ -128,18 +131,13 @@ from torch import Tensor
 from torch.autograd.function import once_differentiable
 from torch.distributed.tensor import DTensor
 
+from xtuner.v1.utils.device import get_device
 
-try:
-    import torch_npu  # noqa: F401
-
-    _NPU_AVAILABLE = torch.npu.is_available()  # type: ignore[attr-defined]
-except ImportError:  # pragma: no cover - CPU-only environments
-    _NPU_AVAILABLE = False
 
 __all__ = [
-    "HC_COLLAPSE_FUSED",
-    "HC_COMBINE_FUSED",
-    "HC_POST_FUSED",
+    "MHC_COLLAPSE_FUSED",
+    "MHC_COMBINE_BACKEND",
+    "MHC_POST_FUSED",
     "MHC_NORM_LINEAR_FUSED",
     "MHC_NORM_LINEAR_SPLIT",
     "MHC_SINKHORN_FUSED",
@@ -147,19 +145,19 @@ __all__ = [
     "hc_combine",
     "hc_split_sinkhorn_fused",
     "mhc_norm_linear",
+    "mhc_norm_linear_servable",
 ]
 
-# All seven mHC env gates are defined here, read once at import, and share one
+# All six mHC env gates are defined here, read once at import, and share one
 # contract: value ``0`` selects that layer's fallback -- the eager/HEAD-reference
 # chain, or the pre-split fused mix kernels for the two split gates; any other
 # value (including unset) keeps the fused path. The all-fused configuration is
-# the production default, and setting all seven to ``0`` restores the complete
+# the production default, and setting all six to ``0`` restores the complete
 # HEAD numerics. The decoder layer
 # (xtuner.v1.module.decoder_layer.mhc) imports the flags and wires them into its
-# dispatch conditions. Note ``XTUNER_HC_POST_FUSED`` refers to the *formulation-level*
+# dispatch conditions. Note ``XTUNER_MHC_POST_FUSED`` refers to the *formulation-level*
 # fusion (batched matmul vs HEAD's broadcast-multiply + reduce-sum chain, ~16x less
-# traffic); the triton combine kernel on top of it is gated separately by
-# ``XTUNER_HC_COMBINE_FUSED``.
+# traffic); the triton combine kernel on top of it has no separate gate.
 # Production face = the hi-lo fused kernel: the fp32 master weight is split
 # host-side into three bf16 segments, widening the effective weight
 # mantissa beyond fp32's 24 bits; the extra MMAs amortize to ~0.02% of a step
@@ -168,13 +166,14 @@ __all__ = [
 MHC_NORM_LINEAR_FUSED = os.environ.get("XTUNER_MHC_NORM_LINEAR_FUSED", "1") != "0"
 MHC_NORM_LINEAR_SPLIT = os.environ.get("XTUNER_MHC_NORM_LINEAR_SPLIT", "1") != "0"
 MHC_SINKHORN_FUSED = os.environ.get("XTUNER_MHC_SINKHORN_FUSED", "1") != "0"
-HC_COMBINE_FUSED = os.environ.get("XTUNER_HC_COMBINE_FUSED", "1") != "0"
 # Native cann_ops_transformer.mhc_post replacement for the triton hc_combine
-# (XTUNER_HC_COMBINE_NATIVE=1). The native op consumes the fp32 sinkhorn mixes
+# (XTUNER_MHC_COMBINE_BACKEND=cann). The native op consumes the fp32 sinkhorn mixes
 # without re-rounding, so its numerics match the triton kernel's default fp32
 # mode end to end. Falls back to the triton path when the wrapper package is
 # absent or the op rejects the inputs.
-HC_COMBINE_NATIVE = os.environ.get("XTUNER_HC_COMBINE_NATIVE", "0") == "1"
+MHC_COMBINE_BACKEND = os.environ.get("XTUNER_MHC_COMBINE_BACKEND", "triton").strip().lower()
+if MHC_COMBINE_BACKEND not in ("triton", "cann"):
+    raise ValueError(f"XTUNER_MHC_COMBINE_BACKEND must be 'triton' or 'cann', got {MHC_COMBINE_BACKEND!r}")
 try:
     # The wrapper's eager entry (`ops.mhc.mhc_post.mhc_post`) routes to
     # MhcPostFunction.apply when any input requires grad, else to the raw op -- the
@@ -183,8 +182,8 @@ try:
     from cann_ops_transformer.ops.mhc.mhc_post import mhc_post as _COT_MHC_POST
 except Exception:  # ImportError or lazy-binding failure: triton path stays default
     _COT_MHC_POST = None
-HC_COLLAPSE_FUSED = os.environ.get("XTUNER_HC_COLLAPSE_FUSED", "1") != "0"
-HC_POST_FUSED = os.environ.get("XTUNER_HC_POST_FUSED", "1") != "0"
+MHC_COLLAPSE_FUSED = os.environ.get("XTUNER_MHC_COLLAPSE_FUSED", "1") != "0"
+MHC_POST_FUSED = os.environ.get("XTUNER_MHC_POST_FUSED", "1") != "0"
 # Precision mode of the triton hc_combine kernels (independent of which backend runs).
 # ``1`` (default): post/comb stay fp32 from load through every fwd/bwd product and the
 # fp32 d_post/d_comb stores -- the sinkhorn mixes are produced fp32 and the native
@@ -225,16 +224,30 @@ _DFN_D_TILE = 512  # feature tile of the d_fn reduction
 # blocks would leave uninitialized rstd rows (silent NaN mixes) with no automatic
 # degrade -- re-run the offline grid probe after any toolchain upgrade.
 _MAX_PROGS = 48
-_PROD_HC = 4  # MindSpeed wrapper contract: the fused mHC kernels specialise hc_mult=4
+_PROD_HC = 4  # the hc_mult the verbatim MindSpeed sinkhorn lane face specialises (combine/collapse are fully HC-generic; sinkhorn has a generic tile face for other pow2)
 # Upper bound on the mix-projection output width MIX = (2 + hc_mult) * hc_mult: the
 # forward/backward kernels allocate a [BLOCK_T=64, MIX_PAD] fp32 accumulator, and past
 # MIX ~= 5120 BiShengIR fails to compile with a UB overflow (hard crash) instead of
 # the graceful eager fallback the gate promises. 128 covers hc_mult <= 10; production
 # is 24 (hc_mult=4).
 _MAX_MIX = 128
-_BLOCK_D = 1024  # feature tile of the collapse per-token row loops ([HC, BLOCK_D] <= 4096)
+# The servable predicate folds the four divisibility contracts into n % 1024 --
+# holds only while every tile width divides the rstd tile.
+assert max(_K_TILE, _DX_K2_TILE, _DFN_D_TILE) <= _RSTD_D_BLOCK
+_BLOCK_D = 1024  # feature tile of the collapse per-token row loops at HC=4
+_COLLAPSE_UB_ELEMS = 4096  # UB budget: the collapse launch shrinks BLOCK_D so HC * BLOCK_D <= this
 _MAX_PROGS_FALLBACK = 24  # long-running production cap (aicore physical block count)
+# Collapse fixed-latency floor: the persistent per-token-row grid amortizes only
+# past ~2k streams (T * hc_mult) -- below that the eager chain is faster under
+# the training accounting (fwd+backward per iteration), on the generic face and
+# the hc4 face alike. Exported for the module-layer formulation gate, which
+# applies it to the generic face only (hc4 keeps the base behaviour at any size).
+COLLAPSE_MIN_GENERIC_WORK = 2048
 _TRITON_MAX_PROGS: list[int | None] = [None]  # probe-resolved cap; None -> _MAX_PROGS
+# Process-level device latch (same one-shot get_device() as the decoder layer's
+# _MHC_FUSED_DEVICE): op entries raise on tensors from any other device -- they
+# would otherwise reach the triton launchers as silent corruption.
+_MHC_DEVICE = get_device()
 _LOG_STATE: dict[str, bool] = {
     "combine": False,
     "collapse": False,
@@ -253,7 +266,7 @@ _COMBINE_BLOCK_D = 256  # feature tile of the combine kernels (14 live tiles ~= 
 # host-bound free). Only pure intermediates are cached — ``comb_flat_padded``
 # stays a fresh ``torch.empty`` because the returned ``comb`` is a view of it
 # and later calls would clobber tensors the autograd graph still references.
-_PADDED_COMB_CACHE: dict[tuple[str, int, str, torch.dtype, float], torch.Tensor] = {}
+_PADDED_COMB_CACHE: dict[tuple[str, int, int, int, str, torch.dtype, float], torch.Tensor] = {}
 # Single-compute-stream assumption: unlike _PADDED_COMB_CACHE, the scratch key
 # has no slot dimension -- one call's forward and backward share the same
 # comb_tmp entry. Safe today because every consumer fully rewrites the buffer
@@ -320,9 +333,15 @@ def _mhc_fwd_kernel(
         for k0 in range(0, N, BLOCK_K):
             k_off = k0 + tl.arange(0, BLOCK_K)
             xv = tl.load(x_ptr + t64 * N + k_off[None, :], mask=t_mask[:, None], other=0.0)
-            wv_hi = tl.load(w_hi_ptr + j_off[:, None].to(tl.int64) * N + k_off[None, :], mask=j_mask[:, None], other=0.0)
-            wv_lo = tl.load(w_lo_ptr + j_off[:, None].to(tl.int64) * N + k_off[None, :], mask=j_mask[:, None], other=0.0)
-            wv_l2 = tl.load(w_lo2_ptr + j_off[:, None].to(tl.int64) * N + k_off[None, :], mask=j_mask[:, None], other=0.0)
+            wv_hi = tl.load(
+                w_hi_ptr + j_off[:, None].to(tl.int64) * N + k_off[None, :], mask=j_mask[:, None], other=0.0
+            )
+            wv_lo = tl.load(
+                w_lo_ptr + j_off[:, None].to(tl.int64) * N + k_off[None, :], mask=j_mask[:, None], other=0.0
+            )
+            wv_l2 = tl.load(
+                w_lo2_ptr + j_off[:, None].to(tl.int64) * N + k_off[None, :], mask=j_mask[:, None], other=0.0
+            )
             acc += tl.dot(xv, tl.trans(wv_hi))
             acc += tl.dot(xv, tl.trans(wv_lo))
             acc += tl.dot(xv, tl.trans(wv_l2))
@@ -366,9 +385,15 @@ def _mhc_fwd_dot_kernel(
         for k0 in range(0, N, BLOCK_K):
             k_off = k0 + tl.arange(0, BLOCK_K)
             xv = tl.load(x_ptr + t64 * N + k_off[None, :], mask=t_mask[:, None], other=0.0)
-            wv_hi = tl.load(w_hi_ptr + j_off[:, None].to(tl.int64) * N + k_off[None, :], mask=j_mask[:, None], other=0.0)
-            wv_lo = tl.load(w_lo_ptr + j_off[:, None].to(tl.int64) * N + k_off[None, :], mask=j_mask[:, None], other=0.0)
-            wv_l2 = tl.load(w_lo2_ptr + j_off[:, None].to(tl.int64) * N + k_off[None, :], mask=j_mask[:, None], other=0.0)
+            wv_hi = tl.load(
+                w_hi_ptr + j_off[:, None].to(tl.int64) * N + k_off[None, :], mask=j_mask[:, None], other=0.0
+            )
+            wv_lo = tl.load(
+                w_lo_ptr + j_off[:, None].to(tl.int64) * N + k_off[None, :], mask=j_mask[:, None], other=0.0
+            )
+            wv_l2 = tl.load(
+                w_lo2_ptr + j_off[:, None].to(tl.int64) * N + k_off[None, :], mask=j_mask[:, None], other=0.0
+            )
             acc += tl.dot(xv, tl.trans(wv_hi))
             acc += tl.dot(xv, tl.trans(wv_lo))
             acc += tl.dot(xv, tl.trans(wv_l2))
@@ -529,32 +554,39 @@ else:
     )
 
 
-def _mhc_servable(x2d: Tensor, w: Tensor) -> bool:
-    """Whether the fused kernels can serve this call (shape/dtype contract).
+def mhc_norm_linear_servable(x2d: Tensor, w: Tensor) -> bool:
+    """Shape contract of the fused norm+linear kernels.
+
+    Only the conditions whose violation the op cannot self-heal are checked: a
+    mismatched weight width (silent OOB reads), a mix width past ``_MAX_MIX``
+    (UB-overflow compile crash) and a flattened width that is not a multiple of
+    the rstd tile (OOB tail reads). Everything else is served or fails loudly:
+    layout is normalized by the op (no-op ``contiguous`` copies), a zero token
+    count yields a correct empty result, non-2D inputs die at the shape unpack,
+    any float ``w`` rides the hi-lo split (bf16 ``w`` reduces to the eager single
+    MMA), and the ``x`` bf16 requirement stays because ``tl.dot`` needs matching
+    operand dtypes (a capability limit, so non-bf16 ``x`` falls back to eager).
+
+    Device is NOT judged here: the module layer (``mhc.py``) routes once per
+    process (``get_device``).
 
     Args:
         x2d (Tensor): Flattened stream activations ``[T, H*D]`` bf16.
-        w (Tensor): Mix projection weight ``[MIX, H*D]`` **fp32 master** (the
-            op splits it into three bf16 segments host-side).
+        w (Tensor): Mix projection weight ``[MIX, H*D]`` (fp32 master, or any
+            float dtype whose hi-lo reconstruction the op splits exactly).
 
     Returns:
         bool: ``True`` when the fused path can serve the request.
     """
-    if not _NPU_AVAILABLE or x2d.device.type != "npu":
-        return False
-    if x2d.dim() != 2 or not x2d.is_contiguous() or not w.is_contiguous():
-        return False
-    n = x2d.shape[1]
+    n = x2d.shape[-1]
     return bool(
         x2d.dtype == torch.bfloat16
-        and w.dtype == torch.float32
-        and w.shape[1] == n
+        and w.shape[-1] == n
         and w.shape[0] <= _MAX_MIX
-        and x2d.shape[0] > 0
+        # All four tile constants (_RSTD_D_BLOCK/_K_TILE/_DX_K2_TILE/_DFN_D_TILE =
+        # 1024/128/512/512) divide 1024, so one check covers the four divisibility
+        # contracts; revisit if any tile grows beyond it.
         and n % _RSTD_D_BLOCK == 0
-        and n % _K_TILE == 0
-        and n % _DX_K2_TILE == 0
-        and n % _DFN_D_TILE == 0
     )
 
 
@@ -579,6 +611,10 @@ class _MhcNormLinearFn(torch.autograd.Function):
         tokens, n = x2d.shape
         mix = w.shape[0]
         mix_pad = max(triton.next_power_of_2(mix), 16)
+        # Layout self-healing: no-op copies for production's packed tensors; exotic
+        # strides are normalized once here instead of being rejected at the caller.
+        x2d = x2d.contiguous()
+        w = w.contiguous()
         rstd = torch.empty((tokens,), dtype=torch.float32, device=x2d.device)
         _mhc_rstd_kernel[(min(tokens, _MAX_PROGS),)](
             x2d, rstd, tokens, N=n, EPS=eps, BLOCK_D=_RSTD_D_BLOCK, num_warps=4
@@ -596,7 +632,18 @@ class _MhcNormLinearFn(torch.autograd.Function):
                 )
             y_raw = torch.empty((tokens, mix_pad), dtype=torch.float32, device=x2d.device)
             _mhc_fwd_dot_kernel[(min(triton.cdiv(tokens, _T_TILE), _MAX_PROGS),)](
-                x2d, w_hi, w_lo, w_lo2, y_raw, tokens, N=n, MIX=mix, MIX_PAD=mix_pad, BLOCK_T=_T_TILE, BLOCK_K=_K_TILE, num_warps=4
+                x2d,
+                w_hi,
+                w_lo,
+                w_lo2,
+                y_raw,
+                tokens,
+                N=n,
+                MIX=mix,
+                MIX_PAD=mix_pad,
+                BLOCK_T=_T_TILE,
+                BLOCK_K=_K_TILE,
+                num_warps=4,
             )
             _mhc_scale_kernel[(min(tokens, _MAX_PROGS),)](
                 y_raw, rstd, y, tokens, MIX=mix, MIX_PAD=mix_pad, num_warps=4
@@ -610,9 +657,22 @@ class _MhcNormLinearFn(torch.autograd.Function):
                     flush=True,
                 )
             _mhc_fwd_kernel[(min(triton.cdiv(tokens, _T_TILE), _MAX_PROGS),)](
-                x2d, w_hi, w_lo, w_lo2, y, rstd, tokens, N=n, MIX=mix, MIX_PAD=mix_pad, BLOCK_T=_T_TILE, BLOCK_K=_K_TILE, num_warps=4
+                x2d,
+                w_hi,
+                w_lo,
+                w_lo2,
+                y,
+                rstd,
+                tokens,
+                N=n,
+                MIX=mix,
+                MIX_PAD=mix_pad,
+                BLOCK_T=_T_TILE,
+                BLOCK_K=_K_TILE,
+                num_warps=4,
             )
-        ctx.save_for_backward(x2d, w, rstd)  # type: ignore[attr-defined]
+        ctx.w_dtype = w.dtype  # type: ignore[attr-defined]
+        ctx.save_for_backward(x2d, w.float(), rstd)  # type: ignore[attr-defined]
         return y
 
     @staticmethod
@@ -653,6 +713,9 @@ class _MhcNormLinearFn(torch.autograd.Function):
             )
             d_w = torch.empty((mix, n), dtype=torch.float32, device=x2d.device)
             d_w.copy_(dw_raw[:mix])
+            # w may be any float dtype now (fp32 master, or bf16/fp16 whose hi-lo
+            # reconstruction stays exact); autograd expects the leaf's dtype.
+            d_w = d_w.to(ctx.w_dtype)  # type: ignore[attr-defined]
         d_x = None
         if ctx.needs_input_grad[0]:  # type: ignore[attr-defined]
             # fp32 operands, single dot (see the class docstring): a cube-only
@@ -688,24 +751,24 @@ class _MhcNormLinearFn(torch.autograd.Function):
         return d_x, d_w, None
 
 
-def mhc_norm_linear(x2d: Tensor, w: Tensor, eps: float) -> Tensor | None:
+def mhc_norm_linear(x2d: Tensor, w: Tensor, eps: float) -> Tensor:
     """Fused mHC input-norm + mix projection.
+
+    Pure fused entry: the caller (``mhc.py`` ``hc_pre``) gates it with
+    ``MHC_NORM_LINEAR_FUSED`` and :func:`mhc_norm_linear_servable`; feeding an
+    out-of-contract tensor here is undefined (no runtime guard).
 
     Args:
         x2d (Tensor): Flattened stream activations ``[T, H*D]`` bf16.
-        w (Tensor): Mix projection weight ``[MIX, H*D]`` **fp32 master**
-            (``hc_fn`` as-is; split into three bf16 segments host-side).
+        w (Tensor): Mix projection weight ``[MIX, H*D]`` (the fp32 master
+            ``hc_fn`` as-is, or any float dtype whose hi-lo reconstruction
+            splits exactly; cast back to the leaf dtype in backward).
         eps (float): RMSNorm epsilon.
 
     Returns:
-        Tensor | None: Mix logits ``[T, MIX]`` fp32, or ``None`` when the
-        fused path cannot serve the request (caller falls back to the eager
-        chain).
+        Tensor: Mix logits ``[T, MIX]`` fp32.
     """
-    if not (MHC_NORM_LINEAR_FUSED and _mhc_servable(x2d, w)):
-        return None
     return _MhcNormLinearFn.apply(x2d, w, eps)
-
 
 
 @triton.jit
@@ -1003,6 +1066,56 @@ def _hc_split_sinkhorn_kernel_part2(
     tl.store(comb_ptr + pid_comb_off + 3 * BLOCK_ALIGN + 5, z, mask=pid_mask)
     tl.store(comb_ptr + pid_comb_off + 3 * BLOCK_ALIGN + 6, z, mask=pid_mask)
     tl.store(comb_ptr + pid_comb_off + 3 * BLOCK_ALIGN + 7, z, mask=pid_mask)
+
+
+@triton.jit
+def _hc_sinkhorn_norm_kernel(
+    comb_tmp_ptr,
+    comb_ptr,
+    batch_seq_size,
+    hc_mult: tl.constexpr,
+    sinkhorn_iters: tl.constexpr,
+    eps: tl.constexpr,
+    group: tl.constexpr,
+    BLOCK_ALIGN: tl.constexpr,
+):
+    # HC-generic tile face of the Sinkhorn projection (pow2 hc_mult != 4). The
+    # hc_mult == 4 production path keeps the verbatim MindSpeed lane kernel with its
+    # hand-replicated torch reduction orders; this face runs the same math with tile
+    # reductions (tl.max / tl.sum), so it is band-equal to the eager chain, not
+    # bitwise. The backward replays its own reduction face -- the resulting O(eps)
+    # fwd/bwd formula term is the same accepted class as the HC=4 face's.
+    ar = tl.arange(0, hc_mult * hc_mult)
+    pid0 = tl.program_id(0) * group
+    pids = pid0 + tl.arange(0, group)
+    pid_mask = pids < batch_seq_size
+    logits = tl.load(
+        comb_tmp_ptr + pids[:, None] * (hc_mult * hc_mult) + ar[None, :], mask=pid_mask[:, None], other=0.0
+    ).to(tl.float32)
+    K = tl.reshape(logits, (group, hc_mult, hc_mult))
+    j_off = tl.arange(0, BLOCK_ALIGN)
+    # Round 1: row softmax (exp(x - rowmax), + eps applied after), then the column
+    # pass -- the eager hc_split_sinkhorn face with tile reductions.
+    row_max = tl.max(K, axis=2)
+    E = tl.exp(K - row_max[:, :, None])
+    s = tl.sum(E, axis=2)
+    K = E / s[:, :, None] + eps
+    c = tl.sum(K, axis=1)
+    K = K / (c + eps)[:, None, :]
+    for _ in range(sinkhorn_iters - 1):
+        r = tl.sum(K, axis=2)
+        K = K / (r + eps)[:, :, None]
+        c = tl.sum(K, axis=1)
+        K = K / (c + eps)[:, None, :]
+    for i in tl.static_range(hc_mult):
+        k_row = tl.reshape(extract_slice(K, [0, i, 0], [group, 1, hc_mult], [1, 1, 1]), (group, hc_mult))
+        zt = tl.zeros([group, BLOCK_ALIGN], dtype=tl.float32)
+        zt = insert_slice(ful=zt, sub=k_row, offsets=[0, 0], sizes=[group, hc_mult], strides=[1, 1])
+        tl.store(
+            comb_ptr + pids[:, None] * (hc_mult * BLOCK_ALIGN) + i * BLOCK_ALIGN + j_off[None, :],
+            zt,
+            mask=pid_mask[:, None],
+        )
 
 
 @triton.jit
@@ -1306,7 +1419,9 @@ def _padded_comb_buffer(rows: int, hc_mult: int, block_align: int, ref: Tensor, 
     Returns:
         Tensor: The cached padded buffer.
     """
-    key = (slot, rows, str(ref.device), ref.dtype, fill)
+    # hc_mult/block_align join the key: mixed-hc_mult callers in one process must
+    # not hit a cached buffer of the wrong padded shape (aclnn copy would reject it).
+    key = (slot, rows, hc_mult, block_align, str(ref.device), ref.dtype, fill)
     buf = _PADDED_COMB_CACHE.get(key)
     if buf is None:
         if len(_PADDED_COMB_CACHE) > 64:
@@ -1357,7 +1472,8 @@ class SinkhornFunction(torch.autograd.Function):
             mixes (Tensor): mHC mix logits ``[B, S, (2+hc_mult)*hc_mult]``.
             hc_scale (Tensor): Per-output learned scales ``[3]``.
             hc_base (Tensor): Learned biases ``[(2+hc_mult)*hc_mult]``.
-            hc_mult (int): HC dimension; only 4 is supported by the kernels.
+            hc_mult (int): HC dimension; a power of two in [2, 8] is served (HC=4
+            keeps the verbatim lane face, 2/8 run the generic tile face).
             sinkhorn_iters (int): Sinkhorn-Knopp iteration count.
             eps (float): Stabilising epsilon.
 
@@ -1367,8 +1483,12 @@ class SinkhornFunction(torch.autograd.Function):
         """
         if len(mixes.shape) != 3:
             raise ValueError(f"this op is not supported when mixes.shape != 3, got {tuple(mixes.shape)}")
-        if hc_mult != 4:
-            raise ValueError(f"hc_mult only support 4, got {hc_mult}")
+        if not (2 <= hc_mult <= 8 and hc_mult & (hc_mult - 1) == 0):
+            # Fused-face range verified on this toolchain: the lane face (hc=4) and
+            # the generic tile face (2/8). Beyond 8 the padded comb row overflows UB
+            # at kernel compile; non-pow2 has no tile representation. Set
+            # XTUNER_MHC_SINKHORN_FUSED=0 to run the eager chain instead.
+            raise ValueError(f"hc_mult must be a power of two in [2, 8] for the fused sinkhorn, got {hc_mult}")
 
         # Flatten batch and sequence dimensions for triton processing
         b, s, _ = mixes.shape
@@ -1408,27 +1528,42 @@ class SinkhornFunction(torch.autograd.Function):
             group_part1,
         )
 
-        # Pad comb tensor for memory alignment: cached buffer, pad columns
-        # already hold -inf, only the leading hc_mult columns are rewritten.
-        comb_tmp_padded = _padded_comb_buffer(
-            batch_seq_size, hc_mult, block_align, mixes, float("-inf"), "fwd_comb_tmp"
-        )
-        comb_tmp_padded[:, :, :hc_mult].copy_(comb_tmp)
         # NOTE: comb_flat_padded stays a fresh empty — the returned comb is a
         # view of it, so a cached buffer would be clobbered by the next call.
         comb_flat_padded = torch.empty((batch_seq_size, hc_mult * block_align), dtype=mixes.dtype, device=mixes.device)
 
-        # Launch Part2 kernel (Comb computation with Sinkhorn normalization)
-        _hc_split_sinkhorn_kernel_part2[(triton.cdiv(batch_seq_size, group_part2),)](
-            comb_tmp_padded,
-            comb_flat_padded,
-            batch_seq_size,
-            hc_mult,
-            sinkhorn_iters,
-            eps,
-            group_part2,
-            BLOCK_ALIGN=block_align,
-        )
+        # Launch Part2 kernel (Comb computation with Sinkhorn normalization).
+        # hc_mult == 4 keeps the verbatim MindSpeed lane kernel (production face,
+        # bitwise vs the eager chain); other pow2 hc_mult run the HC-generic tile
+        # face directly on part1's unpadded comb_tmp (band-equal, see the kernel).
+        if hc_mult == 4:
+            # Pad comb tensor for memory alignment: cached buffer, pad columns
+            # already hold -inf, only the leading hc_mult columns are rewritten.
+            comb_tmp_padded = _padded_comb_buffer(
+                batch_seq_size, hc_mult, block_align, mixes, float("-inf"), "fwd_comb_tmp"
+            )
+            comb_tmp_padded[:, :, :hc_mult].copy_(comb_tmp)
+            _hc_split_sinkhorn_kernel_part2[(triton.cdiv(batch_seq_size, group_part2),)](
+                comb_tmp_padded,
+                comb_flat_padded,
+                batch_seq_size,
+                hc_mult,
+                sinkhorn_iters,
+                eps,
+                group_part2,
+                BLOCK_ALIGN=block_align,
+            )
+        else:
+            _hc_sinkhorn_norm_kernel[(triton.cdiv(batch_seq_size, group_part2),)](
+                comb_tmp,
+                comb_flat_padded,
+                batch_seq_size,
+                hc_mult,
+                sinkhorn_iters,
+                eps,
+                group_part2,
+                BLOCK_ALIGN=block_align,
+            )
 
         # Reshape outputs and restore original layout
         pre = pre_flat.view(b, s, hc_mult)
@@ -1603,13 +1738,16 @@ def hc_split_sinkhorn_fused(
     sinkhorn_iters: int = 20,
     eps: float = 1e-6,
 ) -> tuple[Tensor, Tensor, Tensor]:
-    """Fused split + Sinkhorn projection; mirrors MindSpeed-MM's entry.
+    """Fused split + Sinkhorn projection; mirrors MindSpeed-MM's entry (HC=4
+    verbatim lane face; hc_mult 2/8 run the generic tile face; pow2 > 8
+    raises).
 
     Args:
         mixes (Tensor): mHC mix logits ``[B, S, (2+hc_mult)*hc_mult]``.
         hc_scale (Tensor): Per-output learned scales ``[3]``.
         hc_base (Tensor): Learned biases ``[(2+hc_mult)*hc_mult]``.
-        hc_mult (int): HC dimension; only 4 is supported by the kernels.
+        hc_mult (int): HC dimension; any power of two is served (HC=4 keeps the
+            verbatim lane face, other pow2 run the generic tile face).
         sinkhorn_iters (int): Sinkhorn-Knopp iteration count.
         eps (float): Stabilising epsilon.
 
@@ -1720,6 +1858,8 @@ def _hc_combine_fwd_kernel(
             a3 = a3 + c23[:, None] * r2
             a3 = a3 + c33[:, None] * r3
             tl.store(new_ptr + base + 3 * D, a3.to(tl.bfloat16), mask=m2)
+
+
 @triton.jit
 def _hc_combine_bwd_kernel(
     post_ptr,
@@ -1932,6 +2072,199 @@ def _hc_collapse_bwd_kernel(
         tl.store(d_pre_ptr + t * HC + h_off, d_pre_acc)
 
 
+@triton.jit
+def _hc_combine_fwd_kernel_generic(
+    post_ptr,
+    comb_ptr,
+    out_ptr,
+    res_ptr,
+    new_ptr,
+    T,
+    D,
+    POST_ST_T: tl.constexpr,
+    COMB_ST_T: tl.constexpr,
+    COMB_ST_K: tl.constexpr,
+    HC: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    # Token-tiled (BLOCK_T rows) HC-generic face, structurally the hand-unrolled
+    # production kernel with its 4-lanes spelled as ``tl.static_range`` unrolls:
+    # scalar [BLOCK_T] post/comb lane loads at static offsets (no padded tile /
+    # extract_slice -- this backend rejects tensor containers in jit and compiles
+    # extract_slice forms far slower). Every mul/add computes in fp32 and rounds
+    # once at the store (native mhc_post-aligned), accumulating in k order
+    # exactly as the eager chain.
+    pid = tl.program_id(0)
+    nprogs = tl.num_programs(0)
+    for blk in range(pid, tl.cdiv(T, BLOCK_T), nprogs):
+        t_off = (blk * BLOCK_T + tl.arange(0, BLOCK_T)).to(tl.int64)
+        t_mask = t_off < T
+        pb = post_ptr + t_off * POST_ST_T
+        cb = comb_ptr + t_off * COMB_ST_T
+        for d0 in range(0, D, BLOCK_D):
+            d_off = d0 + tl.arange(0, BLOCK_D)
+            m2 = t_mask[:, None] & (d_off < D)[None, :]
+            out_v = tl.load(out_ptr + t_off[:, None] * D + d_off[None, :], mask=m2, other=0.0).to(tl.float32)
+            base = (t_off * HC)[:, None] * D + d_off[None, :]
+            for n in tl.static_range(HC):
+                p_n = tl.load(pb + n, mask=t_mask, other=0.0).to(tl.float32)
+                acc = p_n[:, None] * out_v
+                for k in tl.static_range(HC):
+                    # comb elements ride [BLOCK_T] loads at static (k, n)
+                    # offsets; the 2D res tiles are L2-resident re-reads.
+                    c_kn = tl.load(cb + k * COMB_ST_K + n, mask=t_mask, other=0.0).to(tl.float32)
+                    r_k = tl.load(res_ptr + base + k * D, mask=m2, other=0.0).to(tl.float32)
+                    acc = acc + c_kn[:, None] * r_k
+                tl.store(new_ptr + base + n * D, acc.to(new_ptr.dtype.element_ty), mask=m2)
+
+
+@triton.jit
+def _hc_combine_bwd_kernel_generic(
+    post_ptr,
+    comb_ptr,
+    out_ptr,
+    res_ptr,
+    g_ptr,
+    dp_ptr,
+    q_ptr,
+    d_out_ptr,
+    d_res_ptr,
+    T,
+    D,
+    POST_ST_T: tl.constexpr,
+    COMB_ST_T: tl.constexpr,
+    COMB_ST_K: tl.constexpr,
+    HC: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    # HC-generic twin of the production backward face: scalar [BLOCK_T] post/comb
+    # lane loads at static offsets (no padded tiles / extract_slice -- this
+    # backend rejects tensor containers in jit and compiles extract_slice forms
+    # far slower). d_post and d_comb accumulate across D chunks in the fp32 RMW
+    # scratches the caller zero-fills: one program per token tile, so the RMW
+    # chain is program-sequential and deterministic, and the [BLOCK_T]
+    # load-add-store pairs stay L2-resident. d_out / d_res accumulate
+    # element-wise over D (no cross-D reduction); the k-order reference tests pin
+    # this sequence against the eager chain.
+    pid = tl.program_id(0)
+    nprogs = tl.num_programs(0)
+    for blk in range(pid, tl.cdiv(T, BLOCK_T), nprogs):
+        t_off = (blk * BLOCK_T + tl.arange(0, BLOCK_T)).to(tl.int64)
+        t_mask = t_off < T
+        pb = post_ptr + t_off * POST_ST_T
+        cb = comb_ptr + t_off * COMB_ST_T
+        for d0 in range(0, D, BLOCK_D):
+            d_off = d0 + tl.arange(0, BLOCK_D)
+            m2 = t_mask[:, None] & (d_off < D)[None, :]
+            row = (t_off * HC)[:, None] * D + d_off[None, :]  # stream row: (t*HC + h) * D + d
+            orow = t_off[:, None] * D + d_off[None, :]  # single-stream row: t * D + d
+            out_v = tl.load(out_ptr + orow, mask=m2, other=0.0).to(tl.float32)
+            # d_out[t, d] = sum_n bf16(post[n] * g[n, d])  (Mul-bwd + ReduceSum, sequential over HC)
+            do_acc = tl.zeros([BLOCK_T, BLOCK_D], dtype=tl.float32)
+            for n in tl.static_range(HC):
+                p_n = tl.load(pb + n, mask=t_mask, other=0.0).to(tl.float32)
+                g_n = tl.load(g_ptr + row + n * D, mask=m2, other=0.0).to(tl.float32)
+                do_acc += p_n[:, None] * g_n
+                # d_post[t, n] = sum_d g[n, d] * out[d]  (Mul-bwd + ReduceSum over D;
+                # fp32 RMW into the dp scratch -- cross-chunk fp32 accumulation,
+                # no intermediate rounding)
+                dp_slot = dp_ptr + t_off * HC + n
+                dp_prev = tl.load(dp_slot, mask=t_mask, other=0.0)
+                tl.store(dp_slot, dp_prev + tl.sum(g_n * out_v, axis=1), mask=t_mask)
+            tl.store(d_out_ptr + orow, do_acc.to(d_out_ptr.dtype.element_ty), mask=m2)
+            for k in tl.static_range(HC):
+                r_k = tl.load(res_ptr + row + k * D, mask=m2, other=0.0).to(tl.float32)
+                # d_res[t, k, d] = sum_n comb[k, n] * g[n, d]  (MatMul-bwd, fp32 accumulation)
+                dr = tl.zeros([BLOCK_T, BLOCK_D], dtype=tl.float32)
+                for n in tl.static_range(HC):
+                    g_n = tl.load(g_ptr + row + n * D, mask=m2, other=0.0).to(tl.float32)
+                    c_kn = tl.load(cb + k * COMB_ST_K + n, mask=t_mask, other=0.0).to(tl.float32)
+                    dr = dr + c_kn[:, None] * g_n
+                    # d_comb[t, k, n] = sum_d res[k, d] * g[n, d]  (fp32 RMW into the
+                    # q scratch; the [BLOCK_T] pair is L2-resident)
+                    q_slot = q_ptr + t_off * (HC * HC) + k * HC + n
+                    q_prev = tl.load(q_slot, mask=t_mask, other=0.0)
+                    tl.store(q_slot, q_prev + tl.sum(r_k * g_n, axis=1), mask=t_mask)
+                tl.store(d_res_ptr + row + k * D, dr.to(d_res_ptr.dtype.element_ty), mask=m2)
+
+
+@triton.jit
+def _hc_collapse_fwd_kernel_generic(
+    pre_ptr,
+    res_ptr,
+    out_ptr,
+    T,
+    D,
+    PRE_ST_T: tl.constexpr,
+    HC: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    nprogs = tl.num_programs(0)
+    for t_i in range(pid, T, nprogs):
+        t = t_i.to(tl.int64)  # type: ignore[attr-defined] # triton: device-side loop index
+        for d0 in range(0, D, BLOCK_D):
+            d_off = d0 + tl.arange(0, BLOCK_D)
+            mask = d_off < D
+            acc = tl.zeros([BLOCK_D], dtype=tl.float32)
+            # sequential k accumulation matches the eager Sum(dim=2) reduction order
+            for k in tl.static_range(HC):
+                pre_k = tl.load(pre_ptr + t * PRE_ST_T + k).to(tl.float32)
+                res_v = tl.load(res_ptr + (t * HC + k) * D + d_off, mask=mask, other=0.0).to(tl.float32)
+                acc += pre_k * res_v
+            tl.store(out_ptr + t * D + d_off, acc.to(out_ptr.dtype.element_ty), mask=mask)
+
+
+@triton.jit
+def _hc_collapse_bwd_kernel_generic(
+    pre_ptr,
+    res_ptr,
+    g_ptr,
+    d_pre_ptr,
+    d_res_ptr,
+    T,
+    D,
+    PRE_ST_T: tl.constexpr,
+    HC: tl.constexpr,
+    HC_PAD: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    # HC-generic via a padded h tile (keeps the tile power-of-two-sized whatever
+    # the backend requires; padded lanes load zeros and never store).
+    pid = tl.program_id(0)
+    nprogs = tl.num_programs(0)
+    h_off = tl.arange(0, HC_PAD)
+    h_mask = h_off < HC
+    for t_i in range(pid, T, nprogs):
+        t = t_i.to(tl.int64)  # type: ignore[attr-defined] # triton: device-side loop index
+        pre_v = tl.load(pre_ptr + t * PRE_ST_T + h_off, mask=h_mask, other=0.0).to(tl.float32)  # [HC_PAD]
+        d_pre_acc = tl.zeros([HC_PAD], dtype=tl.float32)
+        for d0 in range(0, D, BLOCK_D):
+            d_off = d0 + tl.arange(0, BLOCK_D)
+            mask = d_off < D
+            g_v = tl.load(g_ptr + t * D + d_off, mask=mask, other=0.0).to(tl.float32)
+            res_tile = tl.load(
+                res_ptr + (t * HC + h_off[:, None]) * D + d_off[None, :],
+                mask=h_mask[:, None] & mask[None, :],
+                other=0.0,
+            ).to(tl.float32)  # [HC_PAD, BLOCK_D]
+            # eager: fp32 promotion product rounded once at the stream-dtype cast
+            tl.store(
+                d_res_ptr + (t * HC + h_off[:, None]) * D + d_off[None, :],
+                (pre_v[:, None] * g_v[None, :]).to(d_res_ptr.dtype.element_ty),
+                mask=h_mask[:, None] & mask[None, :],
+            )
+            # eager: fp32 promotion product, fp32 accumulation (no intermediate rounding)
+            d_pre_acc += tl.sum(g_v[None, :] * res_tile, axis=1)
+        tl.store(
+            d_pre_ptr + t * HC + h_off,
+            d_pre_acc.to(d_pre_ptr.dtype.element_ty),
+            mask=h_mask,
+        )
+
+
 def _probe_max_progs(device: torch.device) -> int:
     """Verify the 48-program persistent grid fully executes (NaN sentinel).
 
@@ -2063,11 +2396,6 @@ def _resolve_max_progs(device: torch.device) -> None:
             _TRITON_MAX_PROGS[0] = _MAX_PROGS_FALLBACK
 
 
-def _collapse_eager(pre: torch.Tensor, streams: torch.Tensor) -> torch.Tensor:
-    """Eager reference: the hyper-connection pre-collapse chain verbatim."""
-    return (pre.unsqueeze(-1) * streams).sum(dim=2).to(streams.dtype)
-
-
 class _HcCombineFunction(torch.autograd.Function):
     """Fused combine forward/backward.
 
@@ -2089,10 +2417,56 @@ class _HcCombineFunction(torch.autograd.Function):
         t_tokens = res.shape[0] * res.shape[1]
         hc = res.shape[2]
         feat = res.shape[3]
+        _combine_grid = (min(triton.cdiv(t_tokens, _COMBINE_BLOCK_T), _TRITON_MAX_PROGS[0] or _MAX_PROGS),)
+        # Fast path (production shape: hc4 + bf16 + fold-consistent post/comb +
+        # contiguous out/res): the eligibility chain is inlined and the hc4 face
+        # launches with no other per-call host work. Anything off this shape
+        # falls through to layout self-healing + the HC-generic face below.
+        if (
+            hc == _PROD_HC
+            and res.dtype is torch.bfloat16
+            and post.dim() >= 2
+            and post.stride(-1) == 1
+            and post.stride(0) == post.shape[1] * post.stride(1)
+            and comb.dim() >= 2
+            and comb.stride(-1) == 1
+            and comb.stride(0) == comb.shape[1] * comb.stride(1)
+        ):
+            out2 = out.reshape(t_tokens, feat)
+            res2 = res.reshape(t_tokens, hc, feat)
+            if out2.is_contiguous() and res2.is_contiguous():
+                new = torch.empty_like(res2)
+                _hc_combine_fwd_kernel[_combine_grid](
+                    post,
+                    comb,
+                    out2,
+                    res2,
+                    new,
+                    t_tokens,
+                    feat,
+                    POST_ST_T=post.stride(1),
+                    COMB_ST_T=comb.stride(1),
+                    COMB_ST_K=comb.stride(2),
+                    HC=hc,
+                    BLOCK_T=_COMBINE_BLOCK_T,
+                    BLOCK_D=_COMBINE_BLOCK_D,
+                )
+                ctx.save_for_backward(post, comb, out2, res2)  # type: ignore[attr-defined]
+                ctx.orig_shapes = (post.shape, comb.shape, out.shape, res.shape)  # type: ignore[attr-defined]
+                return new.view(res.shape)
+        # Slow path: layout self-healing (post/comb ride stride params that cover
+        # fold-consistent layouts, so production's padded sinkhorn views stay
+        # uncopied); non-foldable or non-contiguous tensors are normalized once.
+        post = post if _fold_strided(post) else post.contiguous()
+        comb = comb if _fold_strided(comb) else comb.contiguous()
         out2 = out.reshape(t_tokens, feat)
         res2 = res.reshape(t_tokens, hc, feat)
+        if not out2.is_contiguous():
+            out2 = out2.contiguous()
+        if not res2.is_contiguous():
+            res2 = res2.contiguous()
         new = torch.empty_like(res2)
-        _hc_combine_fwd_kernel[(min(triton.cdiv(t_tokens, _COMBINE_BLOCK_T), _TRITON_MAX_PROGS[0] or _MAX_PROGS),)](
+        _hc_combine_fwd_kernel_generic[_combine_grid](
             post,
             comb,
             out2,
@@ -2109,7 +2483,7 @@ class _HcCombineFunction(torch.autograd.Function):
         )
         ctx.save_for_backward(post, comb, out2, res2)  # type: ignore[attr-defined]
         ctx.orig_shapes = (post.shape, comb.shape, out.shape, res.shape)  # type: ignore[attr-defined]
-        return new.view_as(res)
+        return new.view(res.shape)
 
     @staticmethod
     @once_differentiable
@@ -2119,29 +2493,62 @@ class _HcCombineFunction(torch.autograd.Function):
         post2, comb2, out2, res2 = ctx.saved_tensors  # type: ignore[attr-defined]
         t_tokens, hc, feat = res2.shape
         g = grad_new.reshape(t_tokens, hc, feat).contiguous()
-        d_post = torch.empty(t_tokens, hc, dtype=post2.dtype, device=res2.device)
-        d_comb = torch.empty(t_tokens, hc, hc, dtype=comb2.dtype, device=res2.device)
         d_out = torch.empty(t_tokens, feat, dtype=res2.dtype, device=res2.device)
         d_res = torch.empty_like(res2)
-        _hc_combine_bwd_kernel[(min(triton.cdiv(t_tokens, _COMBINE_BLOCK_T), _TRITON_MAX_PROGS[0] or _MAX_PROGS),)](
-            post2,
-            comb2,
-            out2,
-            res2,
-            g,
-            d_post,
-            d_comb,
-            d_out,
-            d_res,
-            t_tokens,
-            feat,
-            POST_ST_T=post2.stride(1),
-            COMB_ST_T=comb2.stride(1),
-            COMB_ST_K=comb2.stride(2),
-            HC=hc,
-            BLOCK_T=_COMBINE_BLOCK_T,
-            BLOCK_D=_COMBINE_BLOCK_D,
-        )
+        if hc == _PROD_HC and res2.dtype is torch.bfloat16:
+            d_post = torch.empty(t_tokens, hc, dtype=post2.dtype, device=res2.device)
+            d_comb = torch.empty(t_tokens, hc, hc, dtype=comb2.dtype, device=res2.device)
+            _hc_combine_bwd_kernel[
+                (min(triton.cdiv(t_tokens, _COMBINE_BLOCK_T), _TRITON_MAX_PROGS[0] or _MAX_PROGS),)
+            ](
+                post2,
+                comb2,
+                out2,
+                res2,
+                g,
+                d_post,
+                d_comb,
+                d_out,
+                d_res,
+                t_tokens,
+                feat,
+                POST_ST_T=post2.stride(1),
+                COMB_ST_T=comb2.stride(1),
+                COMB_ST_K=comb2.stride(2),
+                HC=hc,
+                BLOCK_T=_COMBINE_BLOCK_T,
+                BLOCK_D=_COMBINE_BLOCK_D,
+            )
+        else:
+            # fp32 RMW scratches for the cross-chunk accumulators (d_post /
+            # d_comb): the kernel load-add-stores [BLOCK_T] 1D pairs per chunk,
+            # deterministic per the one-program-per-tile ownership. Both cast to
+            # their leaf dtypes once here (no-ops for fp32).
+            dp_buf = torch.zeros(t_tokens, hc, dtype=torch.float32, device=res2.device)
+            q_buf = torch.zeros(t_tokens, hc, hc, dtype=torch.float32, device=res2.device)
+            _hc_combine_bwd_kernel_generic[
+                (min(triton.cdiv(t_tokens, _COMBINE_BLOCK_T), _TRITON_MAX_PROGS[0] or _MAX_PROGS),)
+            ](
+                post2,
+                comb2,
+                out2,
+                res2,
+                g,
+                dp_buf,
+                q_buf,
+                d_out,
+                d_res,
+                t_tokens,
+                feat,
+                POST_ST_T=post2.stride(1),
+                COMB_ST_T=comb2.stride(1),
+                COMB_ST_K=comb2.stride(2),
+                HC=hc,
+                BLOCK_T=_COMBINE_BLOCK_T,
+                BLOCK_D=_COMBINE_BLOCK_D,
+            )
+            d_comb = q_buf.to(comb2.dtype)
+            d_post = dp_buf.to(post2.dtype)
         post_shape, comb_shape, out_shape, res_shape = ctx.orig_shapes  # type: ignore[attr-defined]
         return (
             d_post.view(post_shape),
@@ -2161,12 +2568,48 @@ class _HcCollapseFunction(torch.autograd.Function):
         t_tokens = streams.shape[0] * streams.shape[1]
         hc = streams.shape[2]
         feat = streams.shape[3]
+        # Fast path (production shape: hc4 + bf16 + fold-consistent pre +
+        # contiguous streams): the eligibility chain is inlined and the hc4 face
+        # launches with no other per-call host work (BLOCK_D is the hc4 constant
+        # here). Anything off this shape falls through to layout self-healing +
+        # the HC-generic face below.
+        if (
+            hc == _PROD_HC
+            and streams.dtype is torch.bfloat16
+            and pre.dim() >= 2
+            and pre.stride(-1) == 1
+            and pre.stride(0) == pre.shape[1] * pre.stride(1)
+        ):
+            streams2 = streams.reshape(t_tokens, hc, feat)
+            if streams2.is_contiguous():
+                out = torch.empty(t_tokens, feat, dtype=streams.dtype, device=streams.device)
+                _hc_collapse_fwd_kernel[(min(t_tokens, _TRITON_MAX_PROGS[0] or _MAX_PROGS),)](
+                    pre, streams2, out, t_tokens, feat, PRE_ST_T=pre.stride(1), HC=hc, BLOCK_D=_BLOCK_D
+                )
+                ctx.save_for_backward(pre, streams2)  # type: ignore[attr-defined]
+                ctx.orig_shapes = (pre.shape, streams.shape)  # type: ignore[attr-defined]
+                return out.view(streams.shape[0], streams.shape[1], feat)
+        # Slow path: layout self-healing (pre rides the PRE_ST_T stride param,
+        # which only covers fold-consistent layouts -- anything else is normalized
+        # once here) + BLOCK_D shrunk with HC as a tile-size heuristic.
+        block_d = min(_BLOCK_D, _COLLAPSE_UB_ELEMS // hc)
+        pre_f = pre if _fold_strided(pre) else pre.contiguous()
         streams2 = streams.reshape(t_tokens, hc, feat)
+        if not streams2.is_contiguous():
+            streams2 = streams2.contiguous()
         out = torch.empty(t_tokens, feat, dtype=streams.dtype, device=streams.device)
-        _hc_collapse_fwd_kernel[(min(t_tokens, _TRITON_MAX_PROGS[0] or _MAX_PROGS),)](
-            pre, streams2, out, t_tokens, feat, PRE_ST_T=pre.stride(1), HC=hc, BLOCK_D=_BLOCK_D
-        )
-        ctx.save_for_backward(pre, streams2)  # type: ignore[attr-defined]
+        # hc_mult==4 + bf16 rides the verbatim hand-unrolled production face (its
+        # BiShengIR code quality is far above the generic loop form); every other
+        # shape takes the HC-generic face.
+        if hc == _PROD_HC and streams.dtype is torch.bfloat16:
+            _hc_collapse_fwd_kernel[(min(t_tokens, _TRITON_MAX_PROGS[0] or _MAX_PROGS),)](
+                pre_f, streams2, out, t_tokens, feat, PRE_ST_T=pre_f.stride(1), HC=hc, BLOCK_D=block_d
+            )
+        else:
+            _hc_collapse_fwd_kernel_generic[(min(t_tokens, _TRITON_MAX_PROGS[0] or _MAX_PROGS),)](
+                pre_f, streams2, out, t_tokens, feat, PRE_ST_T=pre_f.stride(1), HC=hc, BLOCK_D=block_d
+            )
+        ctx.save_for_backward(pre_f, streams2)  # type: ignore[attr-defined]
         ctx.orig_shapes = (pre.shape, streams.shape)  # type: ignore[attr-defined]
         return out.view(streams.shape[0], streams.shape[1], feat)
 
@@ -2177,12 +2620,30 @@ class _HcCollapseFunction(torch.autograd.Function):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         pre2, streams2 = ctx.saved_tensors  # type: ignore[attr-defined]
         t_tokens, hc, feat = streams2.shape
+        block_d = min(_BLOCK_D, _COLLAPSE_UB_ELEMS // hc)
         g = grad_out.reshape(t_tokens, feat).contiguous()
         d_pre = torch.empty(t_tokens, hc, dtype=pre2.dtype, device=streams2.device)
         d_res = torch.empty_like(streams2)
-        _hc_collapse_bwd_kernel[(min(t_tokens, _TRITON_MAX_PROGS[0] or _MAX_PROGS),)](
-            pre2, streams2, g, d_pre, d_res, t_tokens, feat, PRE_ST_T=pre2.stride(1), HC=hc, BLOCK_D=_BLOCK_D
-        )
+        if hc == _PROD_HC and streams2.dtype is torch.bfloat16:
+            _hc_collapse_bwd_kernel[(min(t_tokens, _TRITON_MAX_PROGS[0] or _MAX_PROGS),)](
+                pre2, streams2, g, d_pre, d_res, t_tokens, feat, PRE_ST_T=pre2.stride(1), HC=hc, BLOCK_D=block_d
+            )
+        else:
+            # tl.arange needs a power of two: pad the h tile for non-pow2 HC.
+            hc_pad = triton.next_power_of_2(hc)
+            _hc_collapse_bwd_kernel_generic[(min(t_tokens, _TRITON_MAX_PROGS[0] or _MAX_PROGS),)](
+                pre2,
+                streams2,
+                g,
+                d_pre,
+                d_res,
+                t_tokens,
+                feat,
+                PRE_ST_T=pre2.stride(1),
+                HC=hc,
+                HC_PAD=hc_pad,
+                BLOCK_D=block_d,
+            )
         pre_shape, streams_shape = ctx.orig_shapes  # type: ignore[attr-defined]
         return d_pre.view(pre_shape), d_res.view(streams_shape)
 
@@ -2190,60 +2651,19 @@ class _HcCollapseFunction(torch.autograd.Function):
 def _fold_strided(t: torch.Tensor) -> bool:
     """``[B, S, ...]`` fold-consistent strides with a unit innermost axis.
 
-    Covers both the contiguous fresh buffers and the padded / split views the
-    mHC producers hand out (``comb`` is a ``[.., HC, 8]`` slice view); folding
-    ``B`` into ``S`` needs ``stride(0) == S * stride(1)``.
+    Covers both the contiguous fresh buffers and the padded / split views the mHC producers hand out (``comb`` is a
+    ``[.., HC, 8]`` slice view); folding ``B`` into ``S`` needs ``stride(0) == S * stride(1)``.
     """
     return t.dim() >= 2 and t.stride(-1) == 1 and t.stride(0) == t.shape[1] * t.stride(1)
 
 
-def _combine_servable(post: torch.Tensor, comb: torch.Tensor, out: torch.Tensor, res: torch.Tensor) -> bool:
-    """Fused-path eligibility: NPU, hc_mult=4, bf16 streams, fold-consistent strides."""
-    return (
-        _NPU_AVAILABLE
-        and res.device.type == "npu"
-        and res.shape[2] == _PROD_HC
-        and res.dtype == torch.bfloat16
-        and post.dtype in (torch.float32, torch.bfloat16)
-        and comb.dtype in (torch.float32, torch.bfloat16)
-        and out.dtype == torch.bfloat16
-        and _fold_strided(post)
-        and _fold_strided(comb)
-        and out.is_contiguous()
-        and res.is_contiguous()
-    )
-
-
 def _combine_native_servable(post: torch.Tensor, comb: torch.Tensor) -> bool:
-    """Extra preconditions for the native ``mhc_post`` call, on top of
-    :func:`_combine_servable`.
+    """Preconditions for the native ``mhc_post`` call.
 
-    The aclnn/GE contract pins ``h_res``/``h_post`` to DT_FLOAT (the fp32 sinkhorn
-    mixes); ``_combine_servable`` deliberately still admits bf16 post/comb for the
-    triton path (unit-test configs), so without this check a bf16 call would reach
-    the native op, raise, and rely on the fallback path -- now the fp32 requirement
-    is decided here, before any op call.
+    The aclnn/GE contract pins ``h_res``/``h_post`` to DT_FLOAT (the fp32 sinkhorn mixes); without this check a bf16
+    call would reach the native op and raise.
     """
     return post.dtype == torch.float32 and comb.dtype == torch.float32
-
-
-def _collapse_servable(pre: torch.Tensor, streams: torch.Tensor) -> bool:
-    """Fused-path eligibility: NPU, hc_mult=4, bf16 streams, fp32/bf16 pre.
-
-    The production ``pre`` is the sinkhorn split output (fp32 on both the eager
-    and fused paths -- ``mixes`` is fp32 through ``hc_pre``); the kernels upcast
-    it to fp32 in-register, so both dtypes serve (bf16 appears in the unit-test
-    config only).
-    """
-    return (
-        _NPU_AVAILABLE
-        and streams.device.type == "npu"
-        and streams.shape[2] == _PROD_HC
-        and streams.dtype == torch.bfloat16
-        and pre.dtype in (torch.float32, torch.bfloat16)
-        and _fold_strided(pre)
-        and streams.is_contiguous()
-    )
 
 
 def hc_combine(
@@ -2263,8 +2683,23 @@ def hc_combine(
     Returns:
         torch.Tensor: Updated streams ``[B, S, H, D]``.
     """
-    servable = _combine_servable(post, comb, out, res)
-    if HC_COMBINE_NATIVE and _COT_MHC_POST is not None and servable and _combine_native_servable(post, comb):
+    if res.device.type != _MHC_DEVICE:
+        raise ValueError(f"mHC fused inputs must live on the process device ({_MHC_DEVICE}), got {res.device.type}")
+    # Native arm keeps the full precondition set the triton face self-heals around:
+    # the external op takes hc4/bf16/fold-consistent/contiguous tensors only, and a
+    # rejection inside it latches the triton fallback for the whole process.
+    if (
+        MHC_COMBINE_BACKEND == "cann"
+        and _COT_MHC_POST is not None
+        and res.shape[2] == _PROD_HC
+        and res.dtype is torch.bfloat16
+        and out.dtype is torch.bfloat16
+        and out.is_contiguous()
+        and res.is_contiguous()
+        and _fold_strided(post)
+        and _fold_strided(comb)
+        and _combine_native_servable(post, comb)
+    ):
         if not _NATIVE_STATE["latched"]:
             try:
                 if not _NATIVE_STATE["engaged"]:
@@ -2285,15 +2720,6 @@ def hc_combine(
                     "latching the triton fallback for the rest of this process",
                     flush=True,
                 )
-    if not (HC_COMBINE_FUSED and servable):
-        # Non-servable / env-off fallback: the fp32 broadcast chain (the same
-        # expression as the eager alignment reference -- identical fp32
-        # operands and rounding points, inlined here to avoid a circular
-        # import with mhc.py).
-        out_b = post.unsqueeze(-1).float() * out.unsqueeze(-2).float()
-        for hi in range(post.shape[-1]):
-            out_b = out_b + comb[..., hi, :].float().unsqueeze(-1) * res[..., hi, :].float().unsqueeze(-2)
-        return out_b.to(res.dtype)
     _resolve_max_progs(res.device)
     if not _LOG_STATE["combine"]:
         _LOG_STATE["combine"] = True
@@ -2305,6 +2731,9 @@ def hc_collapse(pre: torch.Tensor, streams: torch.Tensor) -> torch.Tensor:
     """Collapse streams into the sublayer input ``collapsed = Σₖ preₖ ·
     streamₖ``.
 
+    Pure fused entry: the caller (``mhc.py`` ``hc_pre``) gates it with
+    ``MHC_COLLAPSE_FUSED`` (plus the process-level device and the entry point).
+
     Args:
         pre (torch.Tensor): Collapse weights ``[B, S, H]`` (fp32 mHC mixes).
         streams (torch.Tensor): Residual streams ``[B, S, H, D]``.
@@ -2312,12 +2741,12 @@ def hc_collapse(pre: torch.Tensor, streams: torch.Tensor) -> torch.Tensor:
     Returns:
         torch.Tensor: Collapsed sublayer input ``[B, S, D]``.
     """
-    if not (HC_COLLAPSE_FUSED and _collapse_servable(pre, streams)):
-        return _collapse_eager(pre, streams)
+    if streams.device.type != _MHC_DEVICE:
+        raise ValueError(
+            f"mHC fused inputs must live on the process device ({_MHC_DEVICE}), got {streams.device.type}"
+        )
     _resolve_max_progs(streams.device)
     if not _LOG_STATE["collapse"]:
         _LOG_STATE["collapse"] = True
         print(f"[glm53] hc_collapse fused engaged: max_progs={_TRITON_MAX_PROGS[0]}", flush=True)
     return _HcCollapseFunction.apply(pre, streams)
-
-

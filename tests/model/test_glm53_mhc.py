@@ -16,7 +16,18 @@ import pytest
 import torch
 import torch.nn as nn
 
+import xtuner.v1.module.decoder_layer.mhc as mhc_mod
 from xtuner.v1.module.decoder_layer.mhc import hc_post, hc_pre, hc_split_sinkhorn
+
+
+def _force_cpu_routing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """CPU 参考面测试显式钉进程设备路由。
+
+    mHC 的设备路由是进程级 latch（``mhc.py`` import 期 ``get_device`` 判一次，逐调用
+    不再判设备）：NPU 盒上默认 ``npu``。本文件的 HF 对拍/退化锚是 CPU eager 参考数学，
+    须显式把 latch 钉回 ``cpu``（同 act_fn 测试 patch 门约定的先例）。
+    """
+    monkeypatch.setattr(mhc_mod, "_MHC_FUSED_DEVICE", "cpu")
 
 
 HC_MULT = 4
@@ -89,11 +100,12 @@ class TestHCSplitSinkhorn:
 
 
 class TestHCPreHCPostMatchesHF:
-    def test_hc_pre_hc_post_matches_hf_hyper_connection(self):
+    def test_hc_pre_hc_post_matches_hf_hyper_connection(self, monkeypatch):
         """hc_pre + sub_block + hc_post, run in fp32, must match HF's
         Glm5NextTextHyperConnection + Glm5NextTextDecoderLayer's residual expression
         closely, exercising the same arithmetic as HF's reference."""
         # fp32 下 hc_pre/hc_post 组合必须与 HF Glm5NextTextHyperConnection 逐值一致。
+        _force_cpu_routing(monkeypatch)
         torch.manual_seed(0)
         hf_hc = _hf_glm53_hyper_connection(HIDDEN, HC_MULT, hc_eps=1e-6, hc_sinkhorn_iters=20)
 
@@ -116,12 +128,13 @@ class TestHCPreHCPostMatchesHF:
         xtuner_out = hc_post(xtuner_sub_out, residual, xtuner_post, xtuner_comb)
         torch.testing.assert_close(xtuner_out, hf_out, atol=1e-4, rtol=1e-4)
 
-    def test_hc_pre_hc_post_matches_hf_bf16(self):
+    def test_hc_pre_hc_post_matches_hf_bf16(self, monkeypatch):
         """The pre-mix follows HF's FP32 path even with BF16 residual streams.
 
         The final residual check allows rounding differences in hc_post.
         """
         # 覆盖训练使用的 BF16 精度；hc_post 仅要求与 HF 容差内一致，不保留其中间舍入。
+        _force_cpu_routing(monkeypatch)
         torch.manual_seed(1)
         hf_hc = _hf_glm53_hyper_connection(HIDDEN, HC_MULT, hc_eps=1e-6, hc_sinkhorn_iters=20)
 
@@ -156,12 +169,16 @@ class TestHCPreHCPostMatchesHF:
         "device",
         ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required"))],
     )
-    def test_bf16_streams_match_hf_forward_and_gradients(self, device: str, fn_dtype: torch.dtype) -> None:
+    def test_bf16_streams_match_hf_forward_and_gradients(
+        self, device: str, fn_dtype: torch.dtype, monkeypatch
+    ) -> None:
         # 用非零缩放和更宽输入核验所有可训练参数的梯度。fn 已 pin fp32（fp32_param_names），
         # 融合 hi-lo 面（NPU）与 HF fp32 面的权重等价（3 段 bf16 拆分 ≈ 25 位 > fp32）；残余
         # 面差 = 融合算子的 norm/GEMM 归约序噪声底（mixes norm_rel ~8.5e-7），经 sigmoid/求和
         # 后在个别元素上翻转 bf16 存储舍入边界（实测 1/16640 元素、1-2 bf16 ulp），故 NPU 上
         # 面容差按该类校准 2.5e-4；CPU（eager 链 = 与 HF 同序的 vendor 面）保持 1e-6。
+        if device == "cpu":
+            _force_cpu_routing(monkeypatch)
         torch.manual_seed(23)
         hf = _hf_glm53_hyper_connection(256, HC_MULT, hc_eps=1e-6, hc_sinkhorn_iters=20).to(device)
         with torch.no_grad():
@@ -188,10 +205,11 @@ class TestHCPreHCPostMatchesHF:
                 # 残差面差来自融合算子的归约序噪声（1-2 bf16 ulp 类）。
                 torch.testing.assert_close(value, expected, atol=2.5e-4, rtol=1e-2)
 
-    def test_zero_init_produces_uniform_stream_collapse(self):
+    def test_zero_init_produces_uniform_stream_collapse(self, monkeypatch):
         """With hc_fn=0/hc_base=0/hc_scale=[1,0,0] (the documented degenerate init), hc_pre
         collapses to a uniform mean-like weighting and hc_post's comb is uniform 1/H."""
         # 零初始化时四条流应等权塌缩，等价于未训练时的普通残差。
+        _force_cpu_routing(monkeypatch)
         hc_mult = HC_MULT
         mix_dim = (2 + hc_mult) * hc_mult
         hc_fn = torch.zeros(mix_dim, hc_mult * HIDDEN, dtype=torch.float32)
@@ -209,8 +227,9 @@ class TestHCPreHCPostMatchesHF:
         torch.testing.assert_close(collapsed, expected_collapsed, atol=1e-4, rtol=1e-4)
         torch.testing.assert_close(post, torch.ones_like(post), atol=1e-5, rtol=1e-5)
 
-    def test_grad_flows_through_hc_pre_and_hc_post(self):
+    def test_grad_flows_through_hc_pre_and_hc_post(self, monkeypatch):
         # 梯度必须穿过 hc_pre/hc_post 到达输入与三组 hc 参数。
+        _force_cpu_routing(monkeypatch)
         torch.manual_seed(0)
         hc_mult = HC_MULT
         mix_dim = (2 + hc_mult) * hc_mult
