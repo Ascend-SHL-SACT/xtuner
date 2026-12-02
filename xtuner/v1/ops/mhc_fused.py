@@ -194,10 +194,10 @@ MHC_POST_FUSED = os.environ.get("XTUNER_MHC_POST_FUSED", "1") != "0"
 # ``0`` restores the HEAD-bitwise eager-replica rounding:
 # bf16-grid re-rounding of the comb/post loads, bf16-rounded fwd/bwd products, and the
 # bf16 round-trip forced on the fp32 d_post/d_comb accumulator stores.
-# Native-path bookkeeping: one-shot engagement print and a latch so a single op-side
-# rejection falls back to triton permanently for this process (the exception text is
-# logged at latch time; nothing is swallowed silently).
-_NATIVE_STATE: dict[str, bool] = {"engaged": False, "latched": False}
+# Native-path bookkeeping: a latch so a single op-side rejection falls back to triton
+# permanently for this process (the exception text is logged at latch time; nothing is
+# swallowed silently).
+_NATIVE_STATE: dict[str, bool] = {"latched": False}
 
 
 # ---------------------------------------------------------------------------
@@ -248,13 +248,6 @@ _TRITON_MAX_PROGS: list[int | None] = [None]  # probe-resolved cap; None -> _MAX
 # _MHC_FUSED_DEVICE): op entries raise on tensors from any other device -- they
 # would otherwise reach the triton launchers as silent corruption.
 _MHC_DEVICE = get_device()
-_LOG_STATE: dict[str, bool] = {
-    "combine": False,
-    "collapse": False,
-    "split_engaged": False,
-    "split_fallback": False,
-    "bwd_split_engaged": False,
-}  # one-shot engagement prints
 _COMBINE_BLOCK_T = 8  # token rows per combine tile ([BLOCK_T, BLOCK_D] fp32 tiles)
 _COMBINE_BLOCK_D = 256  # feature tile of the combine kernels (14 live tiles ~= 112 KB UB)
 
@@ -624,12 +617,6 @@ class _MhcNormLinearFn(torch.autograd.Function):
         w_lo2 = (w - w_hi.to(torch.float32) - w_lo.to(torch.float32)).to(torch.bfloat16)
         y = torch.empty((tokens, mix), dtype=torch.float32, device=x2d.device)
         if MHC_NORM_LINEAR_SPLIT and tokens % _T_TILE == 0:
-            if not _LOG_STATE["split_engaged"]:
-                _LOG_STATE["split_engaged"] = True
-                print(
-                    f"[glm53] mhc_norm_linear fwd split engaged: tokens={tokens}, n={n}, mix={mix}, w=fp32 hi-lo",
-                    flush=True,
-                )
             y_raw = torch.empty((tokens, mix_pad), dtype=torch.float32, device=x2d.device)
             _mhc_fwd_dot_kernel[(min(triton.cdiv(tokens, _T_TILE), _MAX_PROGS),)](
                 x2d,
@@ -649,13 +636,6 @@ class _MhcNormLinearFn(torch.autograd.Function):
                 y_raw, rstd, y, tokens, MIX=mix, MIX_PAD=mix_pad, num_warps=4
             )
         else:
-            if MHC_NORM_LINEAR_SPLIT and not _LOG_STATE["split_fallback"]:
-                _LOG_STATE["split_fallback"] = True
-                print(
-                    f"[glm53] mhc_norm_linear split engaged but tokens={tokens} not a multiple of "
-                    f"{_T_TILE}; falling back to the fused mix kernel",
-                    flush=True,
-                )
             _mhc_fwd_kernel[(min(triton.cdiv(tokens, _T_TILE), _MAX_PROGS),)](
                 x2d,
                 w_hi,
@@ -687,12 +667,6 @@ class _MhcNormLinearFn(torch.autograd.Function):
         mix = w.shape[0]
         mix_pad = max(triton.next_power_of_2(mix), 16)
         dm = dmixes.reshape(tokens, mix).contiguous()
-        if not _LOG_STATE["bwd_split_engaged"]:
-            _LOG_STATE["bwd_split_engaged"] = True
-            print(
-                f"[glm53] mhc_norm_linear bwd split engaged: tokens={tokens}, n={n}, mix={mix}, w=fp32 hi-lo",
-                flush=True,
-            )
         d_w = None
         if ctx.needs_input_grad[1]:  # type: ignore[attr-defined]
             # d_fn: fp32 operands, single dot (see the class docstring); the
@@ -2387,8 +2361,7 @@ def _resolve_max_progs(device: torch.device) -> None:
         except Exception as exc:  # noqa: BLE001 - same blanket probe as the fused conv
             # Make the fallback reason visible: any probe failure (including a
             # transient first-call OOM) latches the conservative cap for the
-            # whole process, and the engagement prints below do not distinguish
-            # a probed cap from a fallback one.
+            # whole process.
             print(
                 f"[glm53] max-progs probe failed ({exc!r}); latching fallback cap {_MAX_PROGS_FALLBACK}",
                 flush=True,
@@ -2702,13 +2675,6 @@ def hc_combine(
     ):
         if not _NATIVE_STATE["latched"]:
             try:
-                if not _NATIVE_STATE["engaged"]:
-                    _NATIVE_STATE["engaged"] = True
-                    try:
-                        rank = torch.distributed.get_rank()
-                    except Exception:  # not launched under torch.distributed (unit tests)
-                        rank = 0
-                    print(f"[glm53] hc_combine native mhc_post engaged (rank {rank})", flush=True)
                 return _COT_MHC_POST(res, comb, out, post)
             except Exception as exc:
                 # Latch after the first rejection so a broken op-side contract costs one
@@ -2721,9 +2687,6 @@ def hc_combine(
                     flush=True,
                 )
     _resolve_max_progs(res.device)
-    if not _LOG_STATE["combine"]:
-        _LOG_STATE["combine"] = True
-        print(f"[glm53] hc_combine fused engaged: token-tiled kernels, max_progs={_TRITON_MAX_PROGS[0]}", flush=True)
     return _HcCombineFunction.apply(post, comb, out, res)
 
 
@@ -2746,7 +2709,4 @@ def hc_collapse(pre: torch.Tensor, streams: torch.Tensor) -> torch.Tensor:
             f"mHC fused inputs must live on the process device ({_MHC_DEVICE}), got {streams.device.type}"
         )
     _resolve_max_progs(streams.device)
-    if not _LOG_STATE["collapse"]:
-        _LOG_STATE["collapse"] = True
-        print(f"[glm53] hc_collapse fused engaged: max_progs={_TRITON_MAX_PROGS[0]}", flush=True)
     return _HcCollapseFunction.apply(pre, streams)
