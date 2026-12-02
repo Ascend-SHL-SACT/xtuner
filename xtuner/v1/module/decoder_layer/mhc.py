@@ -34,13 +34,23 @@ from torch import Tensor
 
 from xtuner.v1.ops.fp32_linear import fp32_linear
 from xtuner.v1.utils.compile import maybe_compile
+from xtuner.v1.utils.device import get_device
 
 
 try:  # fused NPU mHC kernels (triton-ascend); absent on CPU / reference boxes
-    # All five mHC env gates live in xtuner.v1.ops.mhc_fused (single home); the two
-    # dispatch-site flags are consumed at this module's conditions below.
+    # All six mHC env gates live in xtuner.v1.ops.mhc_fused (single home); the four
+    # formulation-level flags are consumed at this module's dispatch conditions below.
     from xtuner.v1.ops.mhc_fused import (
-        HC_POST_FUSED as _HC_POST_FUSED,
+        COLLAPSE_MIN_GENERIC_WORK as _COLLAPSE_MIN_GENERIC_WORK,
+    )
+    from xtuner.v1.ops.mhc_fused import (
+        MHC_COLLAPSE_FUSED as _MHC_COLLAPSE_FUSED,
+    )
+    from xtuner.v1.ops.mhc_fused import (
+        MHC_NORM_LINEAR_FUSED as _MHC_NORM_LINEAR_FUSED,
+    )
+    from xtuner.v1.ops.mhc_fused import (
+        MHC_POST_FUSED as _MHC_POST_FUSED,
     )
     from xtuner.v1.ops.mhc_fused import (
         MHC_SINKHORN_FUSED as _MHC_SINKHORN_FUSED,
@@ -57,16 +67,28 @@ try:  # fused NPU mHC kernels (triton-ascend); absent on CPU / reference boxes
     from xtuner.v1.ops.mhc_fused import (
         mhc_norm_linear as _mhc_norm_linear,
     )
+    from xtuner.v1.ops.mhc_fused import (
+        mhc_norm_linear_servable as _mhc_norm_linear_servable,
+    )
 except ImportError:  # pragma: no cover - triton-less environments
     _mhc_norm_linear = None  # type: ignore[assignment]
     _hc_split_sinkhorn_fused = None  # type: ignore[assignment]
     _hc_combine = None  # type: ignore[assignment]
     _hc_collapse = None  # type: ignore[assignment]
-    # mhc_fused failed to import: every fused branch these two flags gate first
-    # requires an entry point that is None above, so the flags collapse to their
-    # defaults without re-parsing the env (behavior-identical on this path).
-    _HC_POST_FUSED = True
+    # mhc_fused failed to import: every fused branch these four flags gate first
+    # requires an entry point that is None above (short-circuiting before the
+    # servable predicate, which is not bound on this path), so the flags collapse
+    # to their defaults without re-parsing the env (behavior-identical).
+    _MHC_POST_FUSED = True
     _MHC_SINKHORN_FUSED = True
+    _MHC_NORM_LINEAR_FUSED = True
+    _MHC_COLLAPSE_FUSED = True
+    _COLLAPSE_MIN_GENERIC_WORK = 0
+
+# Process-level device family, judged exactly once per process: every dispatch
+# condition in this module keys on this constant and no per-call tensor-device
+# read remains in the mHC family.
+_MHC_FUSED_DEVICE = get_device()
 
 
 __all__ = ["MHCConfig", "hc_split_sinkhorn", "hc_pre", "hc_post"]
@@ -78,7 +100,7 @@ __all__ = ["MHCConfig", "hc_split_sinkhorn", "hc_pre", "hc_post"]
 # doc/progress.md F4) rather than silently wired to a nonexistent module.
 _USE_MHC_KERNELS = os.getenv("XTUNER_USE_MHC_KERNELS", "0") == "1"
 
-# Debug-only parity escape for NPU: XTUNER_HC_POST_FUSED=0 runs the HF broadcast form
+# Debug-only parity escape for NPU: XTUNER_MHC_POST_FUSED=0 runs the HF broadcast form
 # (_hc_post_eager, fp32) instead of the fused triton combine. The faces are bitwise-equal
 # in the forward (and in the d_x / d_res grads), so the escape is for regression
 # bisecting, not a numerics difference.
@@ -219,14 +241,21 @@ def hc_pre(
     # NPU fused path (the GLM-5.3 implementation's default numerics): bf16
     # norm+projection via the rstd-factoring identity -- never materialises the
     # [T, H*D] fp32 normed copy -- plus the on-chip split-Sinkhorn (the eager chain
-    # issues ~5 tiny kernels per Sinkhorn iteration, ~700K instances/step). Both ops
-    # fall back internally (``None`` return / device+hc_mult gate) and the eager chain
-    # below is the CPU reference; the readout is the fused triton collapse by default,
-    # with XTUNER_HC_COLLAPSE_FUSED=0 falling back to eager.
+    # issues ~5 tiny kernels per Sinkhorn iteration, ~700K instances/step). All
+    # gates are evaluated here (process device + env + kernel contract); the ops
+    # entries are pure fused and the eager chains below are the reference faces.
     # hc_fn is pinned fp32 (fp32_param_names): both faces consume the fp32 master uncast.
+    if x_flat.device.type != _MHC_FUSED_DEVICE:
+        raise ValueError(f"mHC inputs must live on the process device ({_MHC_FUSED_DEVICE}), got {x_flat.device.type}")
+    x2d = x_flat.reshape(-1, x_flat.size(-1))
     fused_mixes = None
-    if _mhc_norm_linear is not None and x_flat.device.type == "npu":
-        fused_mixes = _mhc_norm_linear(x_flat.reshape(-1, x_flat.size(-1)), hc_fn, norm_eps)
+    if (
+        _MHC_FUSED_DEVICE == "npu"
+        and _MHC_NORM_LINEAR_FUSED
+        and _mhc_norm_linear is not None
+        and _mhc_norm_linear_servable(x2d, hc_fn)
+    ):
+        fused_mixes = _mhc_norm_linear(x2d, hc_fn, norm_eps)
     if fused_mixes is not None:
         mixes: Tensor = fused_mixes.view(shape[0], shape[1], -1)
     else:
@@ -237,18 +266,36 @@ def hc_pre(
         flat_normed = torch.nn.functional.rms_norm(x_flat.float(), (x_flat.size(-1),), weight=None, eps=norm_eps)
         mixes = fp32_linear(flat_normed, hc_fn, block_size=projection_block_size)
 
-    if _hc_split_sinkhorn_fused is not None and _MHC_SINKHORN_FUSED and hc_mult == 4 and x_flat.device.type == "npu":
+    # Outside the fused sinkhorn's supported range (pow2 in [2, 8]) the eager
+    # chain serves, while the M1/M3 faces around it stay fused.
+    if (
+        _MHC_FUSED_DEVICE == "npu"
+        and _MHC_SINKHORN_FUSED
+        and _hc_split_sinkhorn_fused is not None
+        and 2 <= hc_mult <= 8
+        and hc_mult & (hc_mult - 1) == 0
+    ):
         pre, post, comb = _hc_split_sinkhorn_fused(mixes, hc_scale, hc_base, hc_mult, iters, eps)
     else:
         pre, post, comb = hc_split_sinkhorn(mixes, hc_scale, hc_base, hc_mult, iters, eps)
 
     # Weighted reduce over the hc_mult axis: y[..., d] = sum_h pre[..., h] * x[..., h, d].
-    # Fused triton path by default (XTUNER_HC_COLLAPSE_FUSED=1); its eager fallback is
+    # Fused triton path by default (XTUNER_MHC_COLLAPSE_FUSED=1); its eager fallback is
     # the same expression, so the =0 fallback is numerically identical to HEAD.
-    if _hc_collapse is not None:
-        y = _hc_collapse(pre, x_flat.view(shape))
+    streams = x_flat.view(shape)
+    # Generic-face collapse carries a fixed grid floor: below ~2k streams the eager
+    # chain is faster under the training accounting, so small work routes there.
+    # hc4 keeps the base face at any size.
+    t_streams = x_flat.shape[0] * x_flat.shape[1] * hc_mult
+    if (
+        _MHC_FUSED_DEVICE == "npu"
+        and _MHC_COLLAPSE_FUSED
+        and _hc_collapse is not None
+        and (hc_mult == 4 or t_streams > _COLLAPSE_MIN_GENERIC_WORK)
+    ):
+        y = _hc_collapse(pre, streams)
     else:
-        y = torch.sum(pre.unsqueeze(-1) * x_flat.view(shape), dim=-2)
+        y = torch.sum(pre.unsqueeze(-1) * streams, dim=-2)
     return y.to(dtype), post, comb
 
 
@@ -286,25 +333,19 @@ def hc_post(x: Tensor, residual: Tensor, post: Tensor, comb: Tensor) -> Tensor:
             "has not been ported to this branch yet (see doc/progress.md F4). Unset the env "
             "var to use the default Triton-fused / eager hc_post."
         )
-    if residual.device.type == "npu":
-        # Device gate must be explicit: under torch_npu's transfer_to_npu hook, NPU tensors
-        # report ``is_cuda == True``, which would route Ascend onto the CUDA-only Triton
-        # kernel below and die in BiShengIR (UB overflow compiling _hc_post_bwd_dred_kernel
-        # on 910C), so the NPU dispatch must return before the CUDA gate is evaluated.
-        if not _HC_POST_FUSED:
-            # Parity escape hatch (see the module-level env note): HEAD's HF broadcast
-            # form, slow but bit-comparable against non-NPU reference runs.
-            return _hc_post_eager(x, residual, post, comb)
-        # Fused triton combine by default (XTUNER_HC_COMBINE_FUSED=1, net device-time
-        # win); XTUNER_HC_COMBINE_FUSED=0 falls back to the matmul form in
-        # xtuner.v1.ops.mhc_fused.
-        elif _hc_combine is not None:
-            out = _hc_combine(post, comb, x, residual)
-        else:
-            # mhc_fused failed to import (triton-less NPU box): fall back to the pure-torch
-            # broadcast form, which is NPU-safe and bitwise-equal to the fused face.
-            out = _hc_post_eager(x, residual, post, comb)
-        return out
+    if residual.device.type != _MHC_FUSED_DEVICE:
+        raise ValueError(
+            f"mHC inputs must live on the process device ({_MHC_FUSED_DEVICE}), got {residual.device.type}"
+        )
+    if _MHC_FUSED_DEVICE == "npu":
+        # Process-level routing (import-time ``get_device``): the NPU arm must return
+        # before the CUDA gate below -- under torch_npu's transfer_to_npu hook, NPU
+        # tensors report ``is_cuda == True`` and would route onto the CUDA-only
+        # Triton kernel. ``XTUNER_MHC_POST_FUSED=0`` is the parity escape; a
+        # triton-less import lands on the same eager face.
+        if _MHC_POST_FUSED and _hc_combine is not None:
+            return _hc_combine(post, comb, x, residual)
+        return _hc_post_eager(x, residual, post, comb)
     if residual.is_cuda and residual.dtype == torch.bfloat16 and _hc_post_fused_available():
         from xtuner.v1.ops.hc_post import hc_post_fused
 

@@ -4,16 +4,24 @@
 per-row 标量 rstd 提出投影外；fp32 master 权重在 autograd Function 里拆成三段 bf16，每 k-tile
 三次 MMA 共享一次 x 读；重构逐位精确）
 替换 eager 的 fp32 物化链；N 不是 1024 倍数（rstd 核
-BLOCK_D=1024 硬约束，K/D tile 128/512 随之满足）或设备/x dtype/连续性不满足时返回 None
-交回 eager 链。梯度由 autograd.Function ``_MhcNormLinearFn`` 手写反传给出：
+BLOCK_D=1024 硬约束，K/D tile 128/512 随之满足）或 x dtype/连续性不满足时
+:func:`mhc_norm_linear_servable` 返回 False 交回调用方回 eager 链。梯度由 autograd Function
+``_MhcNormLinearFn`` 手写反传给出：
 d_x = (dm@w)*inv - x*(<g,x>)*inv^3/N，d_w = (dm*inv).T @ x（fp32）。
 
+门职责分层：op 只提供纯 fused 入口 + 契约谓词（不判设备）；env 开关与设备路由（进程级
+``get_device``，进程内判一次）在模块层 ``mhc.py`` 的 ``hc_pre`` 分派条件里。
+
 TestMhcNormLinearServable
-    test_cpu_inputs_return_none: CPU 张量恒返回 None（调用方回退 eager 链）。
-    test_width_gate_requires_multiple_of_1024: N=512/768（虽整除 256/128）-> None。
-    test_shape_dtype_and_contiguity_gates: w dtype/宽度失配、x/w 非连续、T=0 -> None。
-    test_env_flag_off_forces_fallback: MHC_NORM_LINEAR_FUSED=False 时 NPU 上也返回 None。
-    test_valid_bf16_and_fp16_pairs_are_served: N=1024 的 bf16/fp16 同 dtype 对 -> [T, MIX] fp32。
+    test_width_gate_requires_multiple_of_1024: N=512/768（虽整除 256/128）-> False。
+    test_retained_shape_contract_gates: x 非 bf16 / w 宽失配 / MIX 超 128 / n 非 1024 倍数
+        -> False（非连续、T=0、w dtype 已放开为 op 内自愈，正向见 test_glm53_hc_generic_shapes）。
+    test_valid_contract_passes_predicate: 契约对（x bf16 + w fp32 master）-> True。
+    test_cpu_inputs_pass_contract_predicate: 谓词不判设备，CPU 契约张量 -> True
+        （设备路由在模块层进程级完成，见 TestMhcNormLinearRouting）。
+TestMhcNormLinearRouting
+    test_env_flag_off_routes_hc_pre_eager: MHC_NORM_LINEAR_FUSED=False 时 hc_pre 走
+        eager 链（与手动 eager 管线紧对拍），翻回 True 后回到融合面（带内一致）。
 TestMhcNormLinearNumeric
     test_forward_matches_fp32_math_reference: 前向 vs (x*rstd) @ w.T 的 fp32 数学参考，
         maxabs < 5e-5（实测 ~5e-6 @ mixes std ~0.6）。
@@ -34,25 +42,14 @@ TestMhcNormLinearPersistentGrid
 import pytest
 import torch
 
-import xtuner.v1.ops.mhc_fused as hnl
-from xtuner.v1.ops.mhc_fused import mhc_norm_linear
+import xtuner.v1.module.decoder_layer.mhc as mhc_mod
+from xtuner.v1.ops.fp32_linear import fp32_linear
+from xtuner.v1.ops.mhc_fused import mhc_norm_linear, mhc_norm_linear_servable
 from xtuner.v1.utils.device import get_device
 
 
 DEVICE = get_device()
 _requires_accelerator = pytest.mark.skipif(DEVICE != "npu", reason="requires an NPU (fused triton kernels)")
-
-
-@pytest.fixture(autouse=True)
-def _pin_fused_arm(monkeypatch) -> None:
-    """套件显式钉融合臂。
-
-    生产默认即为融合（``XTUNER_MHC_NORM_LINEAR_FUSED=1``，代码与 launch 脚本一致），
-    本套件测的是融合 kernel 自身的契约/对拍/封顶回归——逐用例把
-    ``MHC_NORM_LINEAR_FUSED`` 钉为 True 以隔离环境变量与回退契约用例
-    （``test_env_flag_off_forces_fallback`` 在用例内自行翻转覆盖）。
-    """
-    monkeypatch.setattr(hnl, "MHC_NORM_LINEAR_FUSED", True)
 
 
 def _mhc_args(tokens: int, n: int, mix: int, dtype: torch.dtype = torch.bfloat16) -> tuple[torch.Tensor, torch.Tensor]:
@@ -79,55 +76,87 @@ def _assert_grad_close(g_f: torch.Tensor, g_r: torch.Tensor, name: str) -> None:
     assert norm_rel < 0.02 and max_over_std < 0.1, (name, norm_rel, max_over_std)
 
 
+def _hc_pre_eager_reference(
+    x: torch.Tensor,
+    hc_fn: torch.Tensor,
+    hc_scale: torch.Tensor,
+    hc_base: torch.Tensor,
+    iters: int,
+    eps: float,
+    norm_eps: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """hc_pre 的 eager 参考面（rms_norm fp32 + fp32_linear + split-sinkhorn + 求和）。"""
+    shape = x.size()
+    x_flat = x.flatten(2)
+    flat_normed = torch.nn.functional.rms_norm(x_flat.float(), (x_flat.size(-1),), weight=None, eps=norm_eps)
+    mixes = fp32_linear(flat_normed, hc_fn, block_size=0)
+    pre, post, comb = mhc_mod.hc_split_sinkhorn(mixes, hc_scale, hc_base, 4, iters, eps)
+    y = torch.sum(pre.unsqueeze(-1) * x_flat.view(shape), dim=-2)
+    return y.to(x.dtype), post, comb
+
+
 class TestMhcNormLinearServable:
-    """servable 判定：不可服务时必须返回 None 交回 eager 链。"""
+    """契约谓词（不判设备，设备路由在模块层进程级完成）。"""
 
-    def test_cpu_inputs_return_none(self) -> None:
-        """CPU 张量恒返回 None（无论形状/dtype 是否满足其余条件）。"""
-        x2d = torch.randn(4, 1024, dtype=torch.bfloat16, device="cpu")
-        w = torch.randn(24, 1024, dtype=torch.bfloat16, device="cpu")
-        assert mhc_norm_linear(x2d, w, 1e-5) is None
-
-    @_requires_accelerator
-    @pytest.mark.gpu
     def test_width_gate_requires_multiple_of_1024(self) -> None:
-        """N 非 1024 倍数（512/768，即使整除 256/128）-> None（rstd 核 BLOCK_D=1024 硬约束）。"""
+        """N 非 1024 倍数（512/768，即使整除 256/128）-> False（rstd 核 BLOCK_D=1024 硬约束）。"""
         for n in (512, 768):
-            x2d = torch.randn(4, n, device=DEVICE, dtype=torch.bfloat16)
-            w = torch.randn(24, n, device=DEVICE, dtype=torch.bfloat16)
-            assert mhc_norm_linear(x2d, w, 1e-5) is None, n
+            x2d = torch.randn(4, n, dtype=torch.bfloat16)
+            w = torch.randn(24, n, dtype=torch.float32)
+            assert not mhc_norm_linear_servable(x2d, w), n
 
-    @_requires_accelerator
-    @pytest.mark.gpu
-    def test_shape_dtype_and_contiguity_gates(self) -> None:
-        """x dtype 非 bf16 / w 非 fp32 / w.shape[1] 失配 / x 或 w 非连续 / T=0 -> None。"""
-        x2d = torch.randn(4, 1024, device=DEVICE, dtype=torch.bfloat16)
-        w = torch.randn(24, 1024, device=DEVICE, dtype=torch.float32)
-        assert mhc_norm_linear(x2d.half(), w, 1e-5) is None
-        assert mhc_norm_linear(x2d, w.to(torch.bfloat16), 1e-5) is None  # 旧 bf16-w 契约已移除
-        assert mhc_norm_linear(x2d, torch.randn(24, 2048, device=DEVICE, dtype=torch.float32), 1e-5) is None
-        assert mhc_norm_linear(torch.randn(4, 2048, device=DEVICE, dtype=torch.bfloat16)[:, :1024], w, 1e-5) is None
-        assert mhc_norm_linear(x2d, torch.randn(24, 2048, device=DEVICE, dtype=torch.float32)[:, :1024], 1e-5) is None
-        assert mhc_norm_linear(torch.empty(0, 1024, device=DEVICE, dtype=torch.bfloat16), w, 1e-5) is None
+    def test_retained_shape_contract_gates(self) -> None:
+        """保留守卫（op 无法自愈的三类 + x dtype 能力限制）-> False：x 非 bf16
+        （tl.dot dtype 配对）、w 宽失配（静默 OOB）、MIX 超 128（UB 硬崩）、
+        n 非 1024 倍数（OOB 尾读）。已取消项（非连续、T=0、w 非 fp32）已转为
+        op 内自愈，正向覆盖见 tests/model/test_glm53_hc_generic_shapes.py。"""
+        x2d = torch.randn(4, 1024, dtype=torch.bfloat16)
+        assert not mhc_norm_linear_servable(x2d.half(), torch.randn(24, 1024, dtype=torch.float32))
+        assert not mhc_norm_linear_servable(x2d, torch.randn(24, 2048, dtype=torch.float32))
+        assert not mhc_norm_linear_servable(
+            torch.randn(4, 512, dtype=torch.bfloat16), torch.randn(24, 512, dtype=torch.float32)
+        )
+        assert not mhc_norm_linear_servable(x2d, torch.randn(129, 1024, dtype=torch.float32))
+        assert mhc_norm_linear_servable(x2d, torch.randn(128, 1024, dtype=torch.float32))
 
-    @_requires_accelerator
-    @pytest.mark.gpu
-    def test_env_flag_off_forces_fallback(self, monkeypatch) -> None:
-        """MHC_NORM_LINEAR_FUSED=False（env XTUNER_MHC_NORM_LINEAR_FUSED=0 的导入期效果）-> None。"""
-        x2d, w = _mhc_args(4, 1024, 24)
-        monkeypatch.setattr(hnl, "MHC_NORM_LINEAR_FUSED", False)
-        assert mhc_norm_linear(x2d, w, 1e-5) is None
-        monkeypatch.setattr(hnl, "MHC_NORM_LINEAR_FUSED", True)
-        assert mhc_norm_linear(x2d, w, 1e-5) is not None
-
-    @_requires_accelerator
-    @pytest.mark.gpu
-    def test_valid_contract_pairs_are_served(self) -> None:
-        """契约对（x bf16 + w fp32 master）被服务：返回 [T, MIX] fp32。"""
+    def test_valid_contract_passes_predicate(self) -> None:
+        """契约对（x bf16 + w fp32 master）-> True。"""
         x2d, w = _mhc_args(33, 1024, 24)
-        y = mhc_norm_linear(x2d, w, 1e-5)
-        assert y is not None
-        assert y.dtype == torch.float32 and y.shape == (33, 24)
+        assert mhc_norm_linear_servable(x2d, w)
+
+    def test_cpu_inputs_pass_contract_predicate(self) -> None:
+        """谓词不判设备：CPU 契约张量 -> True（设备路由在模块层进程级完成）。"""
+        x2d = torch.randn(4, 1024, dtype=torch.bfloat16, device="cpu")
+        w = torch.randn(24, 1024, dtype=torch.float32, device="cpu")
+        assert mhc_norm_linear_servable(x2d, w)
+
+
+class TestMhcNormLinearRouting:
+    """模块层路由：env 开关在 hc_pre 分派条件里消费（进程级设备路由随进程，不可单测切换）。"""
+
+    @_requires_accelerator
+    @pytest.mark.gpu
+    def test_env_flag_off_routes_hc_pre_eager(self, monkeypatch) -> None:
+        """MHC_NORM_LINEAR_FUSED=False -> hc_pre 走 eager 链（紧对拍手动 eager 管线）。"""
+        torch.manual_seed(0)
+        shape = (1, 8, 4, 256)
+        x = torch.randn(*shape, device=DEVICE, dtype=torch.bfloat16) * 2
+        hc_fn = torch.randn(24, 1024, device=DEVICE, dtype=torch.float32) * 0.02
+        hc_scale = torch.randn(3, device=DEVICE, dtype=torch.float32)
+        hc_base = torch.randn(24, device=DEVICE, dtype=torch.float32) * 0.02
+
+        monkeypatch.setattr(mhc_mod, "_MHC_NORM_LINEAR_FUSED", False)
+        y_off, post_off, comb_off = mhc_mod.hc_pre(x, hc_fn, hc_scale, hc_base, 4, 20, 1e-6)
+        y_ref, post_ref, comb_ref = _hc_pre_eager_reference(x, hc_fn, hc_scale, hc_base, 20, 1e-6, 1e-6)
+        assert y_off.dtype == torch.bfloat16 and y_off.shape == shape[:2] + (shape[3],)
+        assert (y_off.float() - y_ref.float()).abs().max().item() < 1e-6
+        assert (post_off.float() - post_ref.float()).abs().max().item() < 1e-7
+        assert (comb_off.float() - comb_ref.float()).abs().max().item() < 1e-7
+
+        # 翻回 True：回到融合面（mixes 的 fp32 求和序差异 -> 带内一致，非逐位）。
+        monkeypatch.setattr(mhc_mod, "_MHC_NORM_LINEAR_FUSED", True)
+        y_on, _, _ = mhc_mod.hc_pre(x, hc_fn, hc_scale, hc_base, 4, 20, 1e-6)
+        assert (y_on.float() - y_off.float()).abs().max().item() < 1e-3
 
 
 class TestMhcNormLinearNumeric:
@@ -140,7 +169,6 @@ class TestMhcNormLinearNumeric:
         """前向 == (x*rstd) @ w.T 的 fp32 参考（T 非块倍数 / MIX 非 2 幂 / N 跨 rstd 块）。"""
         x2d, w = _mhc_args(tokens, n, mix)
         y = mhc_norm_linear(x2d, w, 1e-5)
-        assert y is not None
         assert y.dtype == torch.float32 and y.shape == (tokens, mix)
         ref = _mhc_reference(x2d.cpu(), w.cpu(), 1e-5)
         abs_diff = (y.cpu() - ref).abs()
@@ -157,7 +185,6 @@ class TestMhcNormLinearNumeric:
         x_leaf = x2d.detach().clone().requires_grad_(True)
         w_leaf = w.detach().clone().requires_grad_(True)
         y = mhc_norm_linear(x_leaf, w_leaf, 1e-5)
-        assert y is not None
         dm = torch.randn_like(y)
         y.backward(dm)
         assert x_leaf.grad is not None and w_leaf.grad is not None
@@ -177,7 +204,6 @@ class TestMhcNormLinearNumeric:
 
         x_only = x2d.detach().clone().requires_grad_(True)
         y = mhc_norm_linear(x_only, w.detach().clone(), 1e-5)
-        assert y is not None
         y.backward(dm)
         x_r = x2d.detach().clone().requires_grad_(True)
         w_r = w.detach().clone().requires_grad_(True)
@@ -187,7 +213,6 @@ class TestMhcNormLinearNumeric:
 
         w_only = w.detach().clone().requires_grad_(True)
         y2 = mhc_norm_linear(x2d.detach().clone(), w_only, 1e-5)
-        assert y2 is not None
         y2.backward(dm)
         w_r2 = w.detach().clone().requires_grad_(True)
         _mhc_reference(x2d.detach().clone(), w_r2, 1e-5).backward(dm)
@@ -228,7 +253,6 @@ class TestMhcNormLinearPersistentGrid:
         """
         x2d, w = _mhc_args(tokens, n, mix)
         y = mhc_norm_linear(x2d, w, 1e-5)
-        assert y is not None, (tokens, n)
         assert y.dtype == torch.float32 and y.shape == (tokens, mix)
         ref = _mhc_reference(x2d.cpu(), w.cpu(), 1e-5)
         abs_diff = (y.cpu() - ref).abs()
@@ -251,7 +275,6 @@ class TestMhcNormLinearPersistentGrid:
         x_leaf = x2d.detach().clone().requires_grad_(True)
         w_leaf = w.detach().clone().requires_grad_(True)
         y = mhc_norm_linear(x_leaf, w_leaf, 1e-5)
-        assert y is not None, (tokens, n)
         dm = torch.randn_like(y)
         y.backward(dm)
         assert x_leaf.grad is not None and w_leaf.grad is not None

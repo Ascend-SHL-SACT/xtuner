@@ -15,13 +15,13 @@ TestHcCombineFp32Math
     test_fp32_mode_grads_match_fp64_reference    核心回归:d_post/d_comb 相对 fp64 参考 <1e-6(旧实现 ~2.4e-3,必失败)
     test_bf16_post_comb_forward_backward         bf16 post/comb 入参路径前向+反向可用(形状/dtype/有限值)
     test_native_mhc_post_cross_consistency       (cann_ops 可用时)fp32 模式与 native mhc_post 梯度交叉一致 <1e-6
+    test_generic_hc_matches_sequential_reference HC 泛化(HC∈{2,8}):fwd/d_out/d_res 与
+        手工 k 序 fp32 参考逐位一致,d_post/d_comb 相对 fp64 <1e-6
 
 误差度量说明:rel = max|actual-ref| / max|ref|(参考幅值归一的全局最大相对误差)。
 bf16 输出元的逐元素相对误差在近零抵消位元上会无界放大,该度量才能给出稳定阈值;
 fp32 梯度在修复后实测 ~1.5e-7,旧实现因 bf16 存储往返被抬到 ~2.4e-3,分离清晰。
 """
-
-from contextlib import contextmanager
 
 import pytest
 import torch
@@ -81,7 +81,9 @@ def _fp64_reference(post, comb, out, res, grad):
     out64 = out.detach().to("cpu").to(torch.float64)
     res64 = res.detach().to("cpu").to(torch.float64)
     g64 = grad.detach().to("cpu").to(torch.float64)
-    new_ref = post64.unsqueeze(-1) * out64.unsqueeze(-2) + torch.einsum("tkn,tkd->tnd", comb64[0], res64[0]).unsqueeze(0)
+    new_ref = post64.unsqueeze(-1) * out64.unsqueeze(-2) + torch.einsum("tkn,tkd->tnd", comb64[0], res64[0]).unsqueeze(
+        0
+    )
     d_post_ref = torch.einsum("tnd,td->tn", g64[0], out64[0]).unsqueeze(0)
     d_comb_ref = torch.einsum("tkd,tnd->tkn", res64[0], g64[0]).unsqueeze(0)
     d_out_ref = torch.einsum("tn,tnd->td", post64[0], g64[0]).unsqueeze(0)
@@ -164,8 +166,10 @@ class TestHcCombineFp32Math:
         assert c.grad.dtype == torch.float32, f"d_comb dtype {c.grad.dtype} != float32(comb 为 fp32)"
 
         refs = _fp64_reference(post, comb, out, res, grad)
-        errs = {name: _rel_err(act, refs[name]) for name, act in
-                {"new": new, "d_post": p.grad, "d_comb": c.grad, "d_out": o.grad, "d_res": r.grad}.items()}
+        errs = {
+            name: _rel_err(act, refs[name])
+            for name, act in {"new": new, "d_post": p.grad, "d_comb": c.grad, "d_out": o.grad, "d_res": r.grad}.items()
+        }
         diag = ", ".join(f"{k}={v:.3e}" for k, v in errs.items())
 
         # 回归断言:fp32 的 d_post/d_comb 必须达到 fp32 累加精度;旧实现 ~2.9e-3/~2.4e-3
@@ -188,9 +192,7 @@ class TestHcCombineFp32Math:
         """HEAD bf16 系数面参照:与生产 fallback 同式的广播链(matmul 段用
         torch.matmul 与 kernel 的 _cmac4 同为单次舍入的 matmul 语义)。"""
         dtype = res.dtype
-        return post.to(dtype).unsqueeze(-1) * out.unsqueeze(-2) + torch.matmul(
-            comb.to(dtype).transpose(-1, -2), res
-        )
+        return post.to(dtype).unsqueeze(-1) * out.unsqueeze(-2) + torch.matmul(comb.to(dtype).transpose(-1, -2), res)
 
     def test_bf16_post_comb_forward_backward(self):
         """bf16 post/comb 入参路径(unit-test dtype 契约)可正常前向+反向。
@@ -252,3 +254,52 @@ class TestHcCombineFp32Math:
             f"native mhc_post 与 triton fp32 模式的 d_comb 相对误差 {rel_comb:.3e} >= 1e-6 "
             f"(两实现应同为 fp32 端到端, 交叉差为各自累加噪声 ~2.5e-7)"
         )
+
+    @pytest.mark.parametrize("hc", [2, 8])
+    def test_generic_hc_matches_sequential_reference(self, hc):
+        """HC 泛化回归:核以 static_range 保序展开,任意 HC 下 fwd/d_out/d_res 与手工
+        k 序 fp32 参考(逐流累加 + 单次 bf16 舍入,与核同序)逐位一致;d_post/d_comb
+        相对 fp64 参考 <1e-6(与 HC=4 生产面同一 fp32 累加契约)。T=77 走尾 tile
+        部分行,D=1024 走 4 个 D-chunk 跨块累加。
+        """
+        B, T, D = 1, 77, 1024
+        torch.manual_seed(hc)
+        post = torch.randn(B, T, hc, device=DEV, dtype=torch.float32)
+        comb = torch.randn(B, T, hc, hc, device=DEV, dtype=torch.float32)
+        out = torch.randn(B, T, D, device=DEV, dtype=torch.bfloat16)
+        res = torch.randn(B, T, hc, D, device=DEV, dtype=torch.bfloat16)
+        grad = torch.randn(B, T, hc, D, device=DEV, dtype=torch.bfloat16)
+
+        p = post.clone().requires_grad_(True)
+        c = comb.clone().requires_grad_(True)
+        o = out.clone().requires_grad_(True)
+        r = res.clone().requires_grad_(True)
+        new = _combine_triton(p, c, o, r)
+        assert new.shape == res.shape and new.dtype == torch.bfloat16
+        new.backward(grad)
+
+        # 手工顺序参考(与核同序):new 按 k 升序逐流累加;d_out 按 n 升序;
+        # d_res[k] 按 n 升序。全部 fp32 逐项舍入、最终一次 bf16 舍入。
+        new_ref = post.float().unsqueeze(-1) * out.float().unsqueeze(-2)
+        d_out_ref = torch.zeros(B, T, D, dtype=torch.float32, device=DEV)
+        for n in range(hc):
+            d_out_ref = d_out_ref + post[..., n].float().unsqueeze(-1) * grad[..., n, :].float()
+        d_res_ref = torch.empty(B, T, hc, D, dtype=torch.float32, device=DEV)
+        for k in range(hc):
+            # new 的第 k 残差项每流只加一次(在 k 循环体内,勿放进 n 循环)
+            new_ref = new_ref + comb[..., k, :].float().unsqueeze(-1) * res[..., k, :].float().unsqueeze(-2)
+            dr = torch.zeros(B, T, D, dtype=torch.float32, device=DEV)
+            for n in range(hc):
+                dr = dr + comb[..., k, n].float().unsqueeze(-1) * grad[..., n, :].float()
+            d_res_ref[:, :, k] = dr
+        new_ref = new_ref.to(res.dtype)
+
+        torch.testing.assert_close(new, new_ref, atol=0, rtol=0)
+        torch.testing.assert_close(o.grad, d_out_ref.to(res.dtype), atol=0, rtol=0)
+        torch.testing.assert_close(r.grad, d_res_ref.to(res.dtype), atol=0, rtol=0)
+
+        refs = _fp64_reference(post, comb, out, res, grad)
+        rel_post = _rel_err(p.grad, refs["d_post"])
+        rel_comb = _rel_err(c.grad, refs["d_comb"])
+        assert rel_post < 1e-6, f"HC={hc} d_post 相对 fp64 误差 {rel_post:.3e} >= 1e-6"
+        assert rel_comb < 1e-6, f"HC={hc} d_comb 相对 fp64 误差 {rel_comb:.3e} >= 1e-6"
