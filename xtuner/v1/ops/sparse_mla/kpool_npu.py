@@ -55,7 +55,7 @@ from torch import Tensor
 
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.ops.comm import gather_for_sequence_parallel
-from xtuner.v1.utils import get_torch_device_module
+from xtuner.v1.utils import get_device, get_torch_device_module
 
 from . import kpool
 from .kpool import _doc_pool_layout, _visible_tail_tokens, build_pool_index, build_pools
@@ -84,10 +84,10 @@ _BATCHED_SCORE = os.environ.get("XTUNER_GLM53_KPOOL_BATCHED_SCORE", "1") == "1"
 # only compute and store finfo.min). Caller-visible pool ids are unchanged (rows shorter
 # than ``k`` still pick implementation-defined pad columns, masked to -1 by the caller).
 # The win is dominated by the score-kernel row-tile skip and grows with prefix skew
-# (device micro-bench 2026-11-11, 512K-doc shards: e2e x7.9 early rank / x1.7 mid /
-# x1.3 late rank; topk crop [1024,131072] 4.70 -> 1.96 ms averaged over a causal chunk
-# sweep, though the strided ``[:, :w_topk]`` view pays a 1.04-1.19x stride penalty vs a
-# contiguous buffer at equal width). ``0`` restores the full-width rectangle bit for bit.
+# (device micro-bench on 512K-doc shards: e2e wins are largest on early ranks and
+# smallest on late ranks, though the strided ``[:, :w_topk]`` view pays a stride
+# penalty vs a contiguous buffer at equal width). ``0`` restores the full-width
+# rectangle bit for bit.
 _CAUSAL_CROP = os.environ.get("XTUNER_KPOOL_CAUSAL_CROP", "1") == "1"
 
 # Span-dense packed index rows (built by ``pack_visible_tail_into`` below): each row dense
@@ -106,10 +106,17 @@ _CAUSAL_CROP = os.environ.get("XTUNER_KPOOL_CAUSAL_CROP", "1") == "1"
 # 9/78846 rows, score gap 8e-8~5e-7); slot order may also differ on exact ties. Gate
 # is s1-alignment, not bitwise. The aclnn_v2 op needs the cann_ops_transformer wrapper
 # on PYTHONPATH and fails loudly (actionable ImportError) when it is missing.
-_INDEXER_BACKEND = os.environ.get("XTUNER_KPOOL_INDEXER_BACKEND", "aclnn_v2")
+_raw_indexer_backend = os.environ.get("XTUNER_KPOOL_INDEXER_BACKEND")
+_INDEXER_BACKEND = (_raw_indexer_backend or "aclnn_v2").strip().lower()
+# An unrecognized value would otherwise silently select the triton chain and quietly flip
+# A/B arms -- raise instead (reporting the raw value, same as XTUNER_KDA_BACKEND).
+if _INDEXER_BACKEND not in ("aclnn_v2", "triton"):
+    raise ValueError(f"XTUNER_KPOOL_INDEXER_BACKEND must be 'aclnn_v2' or 'triton', got {_raw_indexer_backend!r}")
 _INDEXER_ACLNN_V2 = _INDEXER_BACKEND == "aclnn_v2"
 _DEVICE_MODULE = get_torch_device_module()
-
+# Process-level device family, judged exactly once per process (the same latch as the mHC
+# family): dispatch keys on this constant -- no per-call tensor-device reads.
+_DEVICE = get_device()
 
 
 def _parse_row_chunk(raw: str) -> int:
@@ -133,8 +140,8 @@ def _parse_row_chunk(raw: str) -> int:
 # the bool visibility buffer and the batched ``topk`` workspace all scale with ``S_local x W``
 # (``W`` = the largest document's pool count): a ~512K pack of two ~262K documents at SP=32
 # holds a [16384, 65792] buffer pair (~5.0 GiB) plus a ~2.2 GiB ``topk`` workspace in ONE call
-# (measured on 910C), which device-OOMs against ~53 GiB of resident state (job
-# dyb-q35-xtuner-09, step-1 backward replay, 3.30 GiB free). Chunking the query rows caps
+# (measured on 910C), which device-OOMs against ~53 GiB of resident state at the
+# step-1 backward replay. Chunking the query rows caps
 # every per-call transient at ``row_chunk x W`` independent of the shard length, pack length
 # and balance redistribution (measured ~0.45 GiB at the ``row_chunk=1024`` default, 16x down
 # from the whole-shard layout); per-row
@@ -148,9 +155,8 @@ def _parse_row_chunk(raw: str) -> int:
 # the whole-shard single-topk layout bit for bit.
 #
 # The default 1024 also keeps the per-call transient small enough that the step-1 backward
-# watermark leaves room for HCCL's lazily grown per-communicator buffer pools at SP=32 x 512K
-# (job dyb-q35-xtuner-12): every GiB shaved off the peak widens the free window the clip-time
-# collectives allocate from.
+# watermark leaves room for HCCL's lazily grown per-communicator buffer pools at SP=32 x 512K:
+# every GiB shaved off the peak widens the free window the clip-time collectives allocate from.
 _SCORE_ROW_CHUNK = _parse_row_chunk(os.environ.get("XTUNER_KPOOL_SCORE_ROW_CHUNK", "1024"))
 
 # SP work-balancing overrides for the indexer scorer (see ``npu_kpool_topk_indices``). The
@@ -214,13 +220,14 @@ _POOL_INDEX_CACHE: weakref.WeakKeyDictionary[SequenceContext, dict[tuple[int, in
 # (same lifecycle as _POOL_INDEX_CACHE). torch.nonzero() synchronizes the stream (its
 # output shape is data-dependent); keeping the call once-per-pack instead of once-per
 # indexer invocation avoids a host-sync park on every layer's deep launch queue.
-_BNDBAND_CACHE: weakref.WeakKeyDictionary[SequenceContext, dict[tuple[int, int, int, int, torch.device], Tensor]] = (
-    weakref.WeakKeyDictionary()
-)
+_BNDBAND_CACHE: weakref.WeakKeyDictionary[
+    SequenceContext, dict[tuple[int, int, int, int, torch.device], tuple[Tensor, Tensor]]
+] = weakref.WeakKeyDictionary()
 
 
-def _cached_boundary_rows(seq_ctx: SequenceContext, score_len: int, select_k: int, index_kpool: int,
-                          device: torch.device, shard_start: int) -> Tensor:
+def _cached_boundary_rows(
+    seq_ctx: SequenceContext, score_len: int, select_k: int, index_kpool: int, device: torch.device, shard_start: int
+) -> tuple[Tensor, Tensor]:
     """Boundary-band row indices for one shard: rows whose visible prefix equals select_k
     with a non-empty tail (kpool-1 rows per document). Cached per pack.
     """
@@ -496,13 +503,11 @@ def npu_kpool_topk_indices(
         # computes at ``row_hi``. Host-only, from ranges; ceil pool counts would let
         # documents whose floor pools equal select_k through as zero-item calls.
         shard_start = score_shard_start if score_shard_start is not None else int(seq_ctx.shard_start)
-        has_op_rows = any(
-            (shard_start + r[1] - r[4]) >= index_kpool * (select_k + 1) for r in ranges
-        )
+        has_op_rows = any((shard_start + r[1] - r[4]) >= index_kpool * (select_k + 1) for r in ranges)
         sel_all = None
         if (
             _INDEXER_ACLNN_V2
-            and q_local.device.type == "npu"
+            and _DEVICE == "npu"
             and select_k <= 8192
             and (select_k <= 2048 or select_k % 1024 == 0)
             and has_op_rows
@@ -532,11 +537,7 @@ def npu_kpool_topk_indices(
                 score_shard_start,
             )
         if sel_all is None:
-            if (
-                _BATCHED_SCORE
-                and lightning_indexer_score_into is not None
-                and q_local.device.type == "npu"
-            ):
+            if _BATCHED_SCORE and lightning_indexer_score_into is not None and _DEVICE == "npu":
                 if has_op_rows:
                     # Batched scoring: one kernel launch per segment into a whole-call fp32 buffer
                     # and one whole-shard topk -- no per-segment pad / topk / scatter (see
@@ -563,9 +564,9 @@ def npu_kpool_topk_indices(
                         row_chunk=_SCORE_ROW_CHUNK,
                     ).to(torch.int32)
                     # ``topk`` hands back int64 ids; left as int64 they poison the shared expand
-                    # below -- ``tok`` becomes a 2.1 GB int64 buffer and ``masked_fill_`` (no
-                    # int64 AICORE kernel on 910C) drops to the AI_CPU at ~40 GB/s, ~56 ms per
-                    # call, ~20 s per training step at 128K (run16 step-9 profile). The ids and
+                    # below -- ``tok`` becomes a multi-GB int64 buffer and ``masked_fill_`` (no
+                    # int64 AICORE kernel on 910C) drops to the AI_CPU, many seconds per training
+                    # step at 128K. The ids and
                     # ``_SEL_PAD`` (1<<26) are int32-safe by design; the degenerate/legacy
                     # buffers below are already int32, so this keeps every branch on one dtype.
                 else:
@@ -625,15 +626,18 @@ def npu_kpool_topk_indices(
         # (not _score_pools' shared-pool-shape contract, which per-row doc pool slices
         # do not fit) so the dropped token matches the MSMM arm exactly.
         bnd_rows, bnd_pool_base = _cached_boundary_rows(
-            seq_ctx, score_len, select_k, index_kpool, device,
+            seq_ctx,
+            score_len,
+            select_k,
+            index_kpool,
+            device,
             score_shard_start if score_shard_start is not None else int(seq_ctx.shard_start),
         )
         if bnd_rows.numel():
             cols = torch.arange(select_k, device=device)
             pool_g = pool_key[bnd_pool_base.unsqueeze(-1) + cols]  # [R, select_k, D]
             sc = torch.relu(
-                torch.einsum("rhd,rpd->rhp", q_local[bnd_rows].float(), pool_g.float())
-                * (index_head_dim**-0.5)
+                torch.einsum("rhd,rpd->rhp", q_local[bnd_rows].float(), pool_g.float()) * (index_head_dim**-0.5)
             )
             idx_sc = torch.einsum("rhp,rh->rp", sc, w_all_f[bnd_rows])
             sel_all[bnd_rows] = idx_sc.topk(select_k, dim=-1).indices.to(torch.int32)
@@ -681,8 +685,14 @@ def npu_kpool_topk_indices(
     return out.unsqueeze(1)
 
 
+# Resolved once at import (repo convention: no per-call env reads); XTUNER_SPARSE_MLA_POOL_INDEX_CACHE=0
+# restores the per-call rebuild (the A/B lever for the shared read-only cache).
+_POOL_INDEX_CACHE_ON = os.environ.get("XTUNER_SPARSE_MLA_POOL_INDEX_CACHE", "1") == "1"
+
+
 def _pool_index_cache_on() -> bool:
-    return os.environ.get("XTUNER_SPARSE_MLA_POOL_INDEX_CACHE", "1") == "1"
+    """Whether the per-context pool-index cache is installed (resolved once at import)."""
+    return _POOL_INDEX_CACHE_ON
 
 
 def _cached_pool_index(seq_ctx: SequenceContext, seq_len: int, index_kpool: int, device: torch.device) -> Tensor:
@@ -856,8 +866,8 @@ def _score_and_topk_batched(
     strided rows), and a single batched ``topk``. Each launch's pool axis is clamped to the
     segment's widest row prefix, rounded up to a whole tile: the kernel computes every
     ``[BS, BP]`` tile it is launched over and applies causal visibility only at the store, so
-    an unclamped launch burns full-tile compute on causally-invisible pool columns (a 128K
-    single-document pack scores ~9.6 s/step that way, run18). Skipped columns keep their
+    an unclamped launch burns full-tile compute on causally-invisible pool columns, which a
+    long single-document pack makes the dominant cost). Skipped columns keep their
     ``finfo.min`` prefill, so the ``topk`` sees exactly the scores the unclamped layout
     produced. Padded pool columns read past a document's real keys are zero-keyed and past
     every row's visible prefix, so they score as invalid; the batched ``topk`` may therefore
@@ -984,8 +994,8 @@ def _score_and_topk_batched(
         w_topk = width
     # Transient memory scales as S_local x (largest-document pools + one tile of slack) for
     # *every* row, not each row's own document size: ~2.2 GB fp32 scores_all + ~0.55 GB bool
-    # visible_all per call at 128K/SP=8 (allocator-reused across the 192 calls/step; validated
-    # by run145). The legacy per-segment path instead peaks at the largest rows_d x pools_d
+    # visible_all per call at 128K/SP=8 (allocator-reused across the calls per step). The
+    # legacy per-segment path instead peaks at the largest rows_d x pools_d
     # segment -- budget accordingly when planning 256K / SP-off / heterogeneous packs. Under
     # balanced-SP scoring S_local itself grows on the early ranks (128K single document,
     # ratio 0.5, SP=8: rank 0 scores ~27K rows, 1.66x the uniform 16K, i.e. ~3.6 GB fp32 +
@@ -1230,7 +1240,7 @@ def _score_pools(
         or ``-inf`` (eager path).
     """
     scale = index_head_dim**-0.5
-    if lightning_indexer_score is not None and q_seg.device.type == "npu":
+    if lightning_indexer_score is not None and _DEVICE == "npu":
         # Fused path: relu(dot * scale) is accumulated per [BS, BP] tile with the weighted
         # head sum, fp32 throughout, and the visibility mask is fused into the store.
         return lightning_indexer_score(

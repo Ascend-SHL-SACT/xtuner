@@ -387,14 +387,16 @@ def _global_to_local_indices(
 # ---------------------------------------------------------------------------
 
 
-def _sp_mla_offload_enabled() -> bool:
-    """Whether the SP>1 packed path offloads its KV-slice copies to pinned CPU.
+# Resolved once at import (repo convention: no per-call env reads). When off, the SP>1 path
+# keeps its KV-slice copies on device under stock torch_npu autograd (HEAD behavior), which
+# starves the ``aclnnSparseFlashAttentionGrad`` workspace at 256K (see the
+# :class:`_SpTndSparseMlaFn` docstring).
+_SP_MLA_OFFLOAD = os.environ.get("XTUNER_SP_MLA_OFFLOAD", "0") == "1"
 
-    Gated by ``XTUNER_SP_MLA_OFFLOAD`` (default off). When off, the SP>1 path keeps the slice copies on device under
-    stock torch_npu autograd (HEAD behavior), which starves the ``aclnnSparseFlashAttentionGrad`` workspace at 256K
-    (see the :class:`_SpTndSparseMlaFn` docstring).
-    """
-    return os.environ.get("XTUNER_SP_MLA_OFFLOAD", "0") == "1"
+
+def _sp_mla_offload_enabled() -> bool:
+    """Whether the SP>1 packed path offloads its KV-slice copies to pinned CPU (import-time gate)."""
+    return _SP_MLA_OFFLOAD
 
 
 def _parse_sfa_grad_row_chunk(raw: str) -> int:
@@ -417,7 +419,7 @@ def _parse_sfa_grad_row_chunk(raw: str) -> int:
 # Query-row chunk bound for the packed-path ``aclnnSparseFlashAttentionGrad`` call. The kernel's transient
 # workspace scales with the shard's WHOLE query length (~0.2 GiB per 1K query rows at topk=2048 plus the
 # KV-width outputs): a 16K-row SP shard at 512K packs asks 4.4-4.7 GiB in ONE call and device-OOMs the ranks
-# that miss free memory by tens of MiB (job dyb-q35-xtuner-19, step-1 backward, 4.39-4.50 GiB free on 5 ranks).
+# whose free memory is tens of MiB short at the step-1 backward.
 # Splitting the grad call into fixed-size query-row chunks caps the per-call transient at ~0.2 GiB per 1K rows
 # independent of the shard length and pack length; every chunk's segment KV spans are end-clipped at the
 # chunk's causal extent so the kernel's per-segment causal mask reproduces the unchunked geometry exactly
@@ -446,10 +448,10 @@ if 0 < _SFA_GRAD_ROW_CHUNK < _SFA_GRAD_CHUNK_FLOOR:
 # already small (measured fresh-process pool growth: ~0.47 GiB + 4.25 KiB per KV token, so
 # <= 1.0 GiB at the 128K default), and the stock single-call request is rows-dominated
 # (~2.7 GiB + 4.25 KiB per KV token at 16K rows) — hence chunking stays on for every call
-# and only the copies are gated. All 30720 run32 16N calls and 47% of the job-22 512N calls
+# and only the copies are gated. Nearly all 16N calls and about half of the 512N calls
 # sit at or below 128K, where the D2H+H2D round trip (~4.3 GiB per call) bought no memory:
 # the pinned copies only pay off on the long-doc ranks whose slices push the request past
-# the free memory left at the grad call (job dyb-q35-xtuner-21's rank221, kv ~449K). ``0``
+# the free memory left at the grad call. ``0``
 # restores unconditional offloading bit for bit.
 _SFA_GRAD_OFFLOAD_MIN_KV = int(os.environ.get("XTUNER_SFA_GRAD_OFFLOAD_MIN_KV", "131072"))
 
@@ -640,15 +642,14 @@ class _SpTndSparseMlaFn(torch.autograd.Function):
             # output, so keeping their full-width tensors on device through backward (~1.2 GiB
             # queries + ~1.1 GiB raw per layer at SP32/512K) just starves the
             # ``aclnnSparseFlashAttentionGrad`` workspace of the ranks that are already tens of
-            # MiB short (job dyb-q35-xtuner-20, step-5 backward). Offload them the same way as
+            # MiB short at the backward. Offload them the same way as
             # the key slices; the chunked backward streams each chunk back on demand. The
             # single-call backward (chunk disabled) consumes them whole, so keep those on device.
             # ``raw_output`` is also kept by the downstream einsum against ``w_vc`` for its own
             # backward, but that node runs BEFORE the SFA grad kernel (consumer before producer)
             # and drops the einsum's reference there — saving the pinned host copy in ctx instead
             # of the device tensor lets that release actually return the raw block to the
-            # allocator before the grad kernel allocates its workspace (job dyb-q35-xtuner-21:
-            # 2.39 GiB request vs 1.74 GiB free).
+            # allocator before the grad kernel allocates its oversized workspace.
             if _SFA_GRAD_ROW_CHUNK:
                 q_cpu = torch.empty(query_tnd.shape, dtype=query_tnd.dtype, pin_memory=True, device="cpu")
                 qrope_cpu = torch.empty(
@@ -1125,8 +1126,7 @@ def _sparse_mla_tnd_packed(
     if _SFA_GRAD_ROW_CHUNK:
         # Chunked-grad path: identical stock forward; the backward splits the
         # aclnnSparseFlashAttentionGrad call into query-row chunks so its
-        # workspace stops scaling with the shard's whole query length
-        # (job dyb-q35-xtuner-19).
+        # workspace stops scaling with the shard's whole query length.
         return SparseMLAOutputs(
             *_SpTndSparseMlaChunkedGradFn.apply(
                 q_nope,

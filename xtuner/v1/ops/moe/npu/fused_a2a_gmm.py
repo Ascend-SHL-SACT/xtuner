@@ -16,7 +16,7 @@ the weight's in/out dims transposed; dW via a per-expert matmul loop (writes dir
 Under activation-checkpoint recompute (``RECOMPUTE_RATIO > 0``) the whole-MoE-layer reentrant
 checkpoint re-issues both fused a2a ops in backward. The re-issued grouped-matmul stage nans
 unless the forward-only weight clones are detached (``no_grad`` in
-``fused_dispatch_mlp_combine``) — see that function for the root cause and the run52/run67 A/B.
+``fused_dispatch_mlp_combine``) — see that function for the root cause.
 
 Op contract (probed on Ascend910, CANN9.2/torch_npu2.9.1 — see memory
 ``npu-alltoallv-gmm-probe-verdict``): ``hcom=`` (not ``group=``); ``gmm_weight`` 3D
@@ -25,7 +25,7 @@ Op contract (probed on Ascend910, CANN9.2/torch_npu2.9.1 — see memory
 respectively); ``permute_out_flag=True`` returns the 3rd tensor = a2a output already permuted to
 local-expert order, reused for dW. The cluster CANN tiling rejects count lists longer than 256
 entries (``grouped_mat_mul_allto_allv_tiling.cpp:350``, "The length of recvCnts[288] should be in
-(0, 256]" — job-dyb-q35-xtuner-52, GLM-5.3-Flash: 288 experts at EP32), so
+(0, 256]" — GLM-5.3-Flash: 288 experts at EP32), so
 ``fused_dispatch_mlp_combine`` splits the local experts into balanced chunks (each call's
 send/recv lists stay ``ep * size_c <= 256`` entries) and runs the pipeline once per chunk, with a
 one-row-per-rank structural pad so no chunk's outbound counts go all-zero (the op hard-fails on
@@ -60,13 +60,15 @@ if TYPE_CHECKING:
     from xtuner.v1.module.dispatcher import PreDispatchResult
 
 
-def is_enabled() -> bool:
-    """Return whether fused MoE dispatch-alltoallv+grouped-matmul is on.
+# Resolved once at import (repo convention: no per-forward env reads; the gate predicate in
+# the MoE decoder layer's forward reads it through ``is_enabled``). Default OFF
+# (byte-identical to HEAD).
+_FUSED_A2A_GMM = os.environ.get("XTUNER_MOE_FUSED_A2A_GMM", "0") == "1"
 
-    Returns:
-        bool: True when ``XTUNER_MOE_FUSED_A2A_GMM=1``. Default OFF (byte-identical to HEAD).
-    """
-    return os.environ.get("XTUNER_MOE_FUSED_A2A_GMM", "0") == "1"
+
+def is_enabled() -> bool:
+    """Return whether fused MoE dispatch-alltoallv+grouped-matmul is on (import-time gate)."""
+    return _FUSED_A2A_GMM
 
 
 def _resolve_hcom(ep_group: dist.ProcessGroup) -> tuple[str, int]:
@@ -138,7 +140,7 @@ def _plan_local_expert_chunks(ep_size: int, e_local: int) -> list[tuple[int, int
 
     The cluster CANN tiling (cann-9.0.0) rejects ``send_counts``/``recv_counts`` lists longer than
     256 entries: ``grouped_mat_mul_allto_allv_tiling.cpp:350``, "The length of recvCnts[288] should
-    be in (0, 256]" (job-dyb-q35-xtuner-52, GLM-5.3-Flash: 288 routed experts at EP32). Each chunk
+    be in (0, 256]" (GLM-5.3-Flash: 288 routed experts at EP32). Each chunk
     issues one fused call over ``size_c`` of the rank's local experts, i.e. ``ep_size * size_c``
     count entries; chunking is balanced so no call is needlessly small.
 
@@ -229,7 +231,7 @@ class AlltoallvPermuteGmm(torch.autograd.Function):
         # this layout with ``trans_gmm_weight=False``), materialized detached (``no_grad``) in
         # ``fused_dispatch_mlp_combine`` before the metadata ``all_to_all_single`` in
         # ``_compute_counts``. The detach is the recompute-nan fix -- see
-        # ``fused_dispatch_mlp_combine`` for the root cause and the run52/run67 A/B.
+        # ``fused_dispatch_mlp_combine`` for the root cause.
         # The native ``[E, out, in]`` ``weight`` is the FSDP-managed parameter; the backward reads
         # it LIVE (``ctx.weight_ref``) instead of saving it, so the FSDP all-gathered full buffer is
         # not pinned across layers. The MoEDecoderLayer ``pre_backward`` hook re-unshards the
@@ -429,10 +431,10 @@ def fused_dispatch_mlp_combine(
     # and DETACHED under ``no_grad``. This detach is the activation-checkpoint recompute-nan fix:
     # under the whole-MoE-layer reentrant checkpoint the backward re-runs this function with grad
     # enabled, and a grad-tracked ``.contiguous()`` clone (a CopySlices non-leaf) lets the fused
-    # op's grouped-matmul stage read an invalid weight buffer and emit nan on most ranks (run52:
-    # the a2a stage, reading the stable activation leaf, stays finite; only the gmm stage that
-    # reads the weight clone nans). Detaching makes ``w1_fwd``/``w2_fwd`` stable leaves, so the gmm
-    # reads a valid weight and the re-issue stays finite (run67/68/69, 10-step stable).
+    # op's grouped-matmul stage read an invalid weight buffer and emit nan on most ranks (the
+    # a2a stage, reading the stable activation leaf, stays finite; only the gmm stage that
+    # reads the weight clone nans). Detaching makes ``w1_fwd``/``w2_fwd`` stable leaves, so the
+    # re-issued gmm reads a valid weight and stays finite.
     # The native ``[E, out, in]`` ``w1``/``w2`` are also passed so the hand-written backward reads
     # them unchanged (dX sibling-op + dW loop -> native layout). ``w1_fwd``/``w2_fwd`` are
     # forward-only: their backward grad slot returns ``None`` (dW flows to the native weight via
