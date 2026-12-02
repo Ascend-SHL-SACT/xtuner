@@ -48,8 +48,8 @@ TestSfaSkipRecompute
     test_pop_prunes_empty_lane: pop 排干即修剪 lane，变长求值不为出现过的形状残留空 deque。
 """
 
-import os
 from collections import deque
+from importlib import import_module
 
 import pytest
 import torch
@@ -57,8 +57,10 @@ import torch
 
 torch_npu = pytest.importorskip("torch_npu")
 
-os.environ.setdefault("XTUNER_SP_MLA_OFFLOAD", "1")
-
+# import_module form: "import a.b.c as x" trips the ops-package shadowing (the ``sparse_mla``
+# function export covers the like-named subpackage attribute on xtuner.v1.ops) --
+# import_module resolves via sys.modules and is immune to it.
+npu_sparse_mla_mod = import_module("xtuner.v1.ops.sparse_mla.npu_sparse_mla")  # noqa: E402
 from xtuner.v1.data_proto import SequenceContext  # noqa: E402
 from xtuner.v1.model.utils.checkpointing import apply_activation_checkpointing  # noqa: E402
 from xtuner.v1.ops.sparse_mla import kpool_npu  # noqa: E402
@@ -268,8 +270,8 @@ def _assert_gate_on_off_parity(monkeypatch: pytest.MonkeyPatch, block: _AttnBloc
 @pytest.fixture(autouse=True)
 def _sfa_route(monkeypatch: pytest.MonkeyPatch):
     """钉住生产 offload Fn 路由与设备驻留默认（SP>1 + offload=1 + row-chunk 0），隔离 stash。"""
-    monkeypatch.setenv("XTUNER_SP_MLA_OFFLOAD", "1")
-    monkeypatch.setitem(npu_sparse_mla.__globals__, "_SFA_GRAD_ROW_CHUNK", 0)
+    monkeypatch.setattr(npu_sparse_mla_mod, "_SP_MLA_OFFLOAD", True)
+    monkeypatch.setitem(npu_sparse_mla_mod.__dict__, "_SFA_GRAD_ROW_CHUNK", 0)
     # 测试默认设备驻留模式；卸载用例自行翻转（防环境变量泄漏进无关用例）。
     monkeypatch.setattr(activation_offload_npu, "_SFA_STASH_OFFLOAD", False)
     _sfa_stash.clear()

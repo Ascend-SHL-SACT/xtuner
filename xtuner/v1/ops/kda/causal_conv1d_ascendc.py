@@ -60,6 +60,10 @@ _MAX_WIDTH = 4
 # (tile kernel) or "eager" (vectorised shift-MAD ops) opt back into the in-repo
 # paths as the explicit fallback and parity referencing.
 _CONV_BWD = (os.environ.get("XTUNER_NPU_CONV_BWD") or "fla_npu").lower()
+# An unrecognized value would otherwise land silently on the slowest face (the
+# catch-all eager master switch below) and quietly flip A/B arms.
+if _CONV_BWD not in ("fla_npu", "fla", "tbe", "0", "off", "triton", "eager"):
+    raise ValueError(f"XTUNER_NPU_CONV_BWD must be one of fla_npu/fla/tbe/0/off/triton/eager, got {_CONV_BWD!r}")
 _CONV_BWD_TRITON = _TRITON_IMPORT_OK and _CONV_BWD == "triton"
 # Non-fla vectorised path master switch (covers both triton and eager).
 _CONV_BWD_EAGER = _CONV_BWD not in ("fla_npu", "fla", "tbe", "0", "off")
@@ -689,14 +693,6 @@ def _fused_conv_available(device: torch.device) -> bool:
             dx, dw = _conv_bwd_aclnn(x, None, w, y.unsqueeze(0), [0, 64], activation=0)
             assert y.shape == (64, 128) and dx.shape == x.shape and dw.shape == w.shape
             _FUSED_STATE["ok"] = True
-            # Label reflects the actual dispatch engine, not just the non-fla
-            # master switch (which covers both triton and eager): env=triton
-            # with the probe ok resolves to triton, not eager.
-            if _CONV_BWD_EAGER:
-                bwd = "triton" if (_CONV_BWD_TRITON and _conv_bwd_triton_available(device)) else "eager"
-            else:
-                bwd = "fla_npu"
-            print(f"[glm53] causal_conv1d fused engaged: fla_npu AscendC (xtuner-qwen port), bwd={bwd}", flush=True)
         except Exception as exc:  # noqa: BLE001 - q35 probes with the same blanket catch
             print(f"[glm53] causal_conv1d fused unavailable ({exc}); eager fallback", flush=True)
     return _FUSED_STATE["ok"]

@@ -202,7 +202,7 @@ class TestPoolIndexCacheLever:
 
     def test_lever_off_recomputes_each_call(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Cache off: repeated calls rebuild (fresh object each time) with identical values."""
-        monkeypatch.setenv("XTUNER_SPARSE_MLA_POOL_INDEX_CACHE", "0")
+        monkeypatch.setattr(kpool_npu, "_POOL_INDEX_CACHE_ON", False)
         doc_lens = [7, 3, 16]
         seq_len = sum(doc_lens)
         ctx = _make_ctx(doc_lens)
@@ -213,14 +213,14 @@ class TestPoolIndexCacheLever:
 
     def test_lever_off_populates_no_cache(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Cache off: nothing is recorded under the context's weak key."""
-        monkeypatch.setenv("XTUNER_SPARSE_MLA_POOL_INDEX_CACHE", "0")
+        monkeypatch.setattr(kpool_npu, "_POOL_INDEX_CACHE_ON", False)
         ctx = _make_ctx([5, 9])
         kpool.build_pool_index(ctx, 14, 4, DEVICE)
         assert ctx not in kpool_npu._POOL_INDEX_CACHE
 
     def test_lever_on_default_reuses_object(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Cache on (default): repeated calls return the same shared read-only tensor."""
-        monkeypatch.delenv("XTUNER_SPARSE_MLA_POOL_INDEX_CACHE", raising=False)
+        monkeypatch.setattr(kpool_npu, "_POOL_INDEX_CACHE_ON", True)
         doc_lens = [7, 3, 16]
         seq_len = sum(doc_lens)
         ctx = _make_ctx(doc_lens)
@@ -233,8 +233,8 @@ class TestPoolIndexCacheLever:
         doc_lens = [7, 3, 16]
         seq_len = sum(doc_lens)
         ctx = _make_ctx(doc_lens)
-        monkeypatch.setenv("XTUNER_SPARSE_MLA_POOL_INDEX_CACHE", "0")
+        monkeypatch.setattr(kpool_npu, "_POOL_INDEX_CACHE_ON", False)
         off = kpool.build_pool_index(ctx, seq_len, 4, DEVICE)
-        monkeypatch.delenv("XTUNER_SPARSE_MLA_POOL_INDEX_CACHE", raising=False)
+        monkeypatch.setattr(kpool_npu, "_POOL_INDEX_CACHE_ON", True)
         on = kpool.build_pool_index(ctx, seq_len, 4, DEVICE)
         assert torch.equal(off, on)

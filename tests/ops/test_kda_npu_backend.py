@@ -2,8 +2,8 @@
 """Tests for ``xtuner.v1.ops.kda.npu_backend``: the fla 0.4.2 KDA surface re-exposed on fla_npu.
 
 TestNpuImplSelected
-    XTUNER_KDA_BACKEND matrix (npu/fla/junk/case+space) and the unset fallback to the device
-    helper.
+    XTUNER_KDA_BACKEND resolution matrix (npu/fla/junk-raises/case+space) and the unset
+    fallback to the process device, through the pure resolver behind the import-time latch.
 
 TestGateStash
     The one-slot ``fused_kda_gate`` -> ``chunk_kda`` / ``fused_recurrent_kda`` handoff: identity
@@ -18,8 +18,8 @@ TestCausalConv1d
     fallback, unsupported kwargs.
 
 TestRmsNormGated
-    CPU fp32 math, NPU fp32/bf16 regimes, the ``XTUNER_NPU_FUSED_GATED_NORM`` env switch, and
-    the unsupported-option rejections.
+    CPU fp32 math, NPU fp32/bf16 regimes, the ``XTUNER_NPU_FUSED_GATED_NORM`` import-time
+    face gate, and the unsupported-option rejections.
 
 TestBackendModules / TestGetterDispatch
     The base modules' init state and the getters' NPU dispatch.
@@ -27,8 +27,10 @@ TestBackendModules / TestGetterDispatch
 
 from __future__ import annotations
 
+import contextlib
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from typing import Any
 
 import pytest
@@ -40,6 +42,8 @@ from xtuner.v1.ops.kda.npu_backend import (
     FusedRMSNormGated,
     ShortConvolution,
     _chunk_kda_generic_eager,
+    _resolve_backend,
+    _resolve_npu_impl_selected,
     causal_conv1d,
     chunk_kda,
     fused_kda_gate,
@@ -57,6 +61,23 @@ except ImportError:
     _NPU_AVAILABLE = False
 
 requires_npu = pytest.mark.skipif(not _NPU_AVAILABLE, reason="requires an Ascend NPU")
+
+
+@contextmanager
+def _cpu_process() -> Iterator[None]:
+    """Simulate a CPU process for the entries' process-device latch.
+
+    The op entries validate tensors against ``npu_backend._DEVICE`` (judged once at import
+    from the real accelerator); the CPU-eager faces are served by patching the latch to
+    ``"cpu"`` for the duration, exactly as a CPU-only box would resolve it.
+    """
+    real = npu_backend._DEVICE
+    npu_backend._DEVICE = "cpu"
+    try:
+        yield
+    finally:
+        npu_backend._DEVICE = real
+
 
 # bf16 kernel-vs-eager parity budget (observed max abs error is <= 1e-3 on every tensor).
 _PARITY_RTOL = 2e-2
@@ -132,18 +153,19 @@ def _run_kda(
     """
     ins = _make_kda_inputs(device, seq_len, heads, seed)
     gate = fused_kda_gate(ins["g_raw"], ins["A_log"], dt_bias=ins["dt_bias"], lower_bound=-5.0)
-    o, final_state = fn(
-        q=ins["q"],
-        k=ins["k"],
-        v=ins["v"],
-        g=gate,
-        beta=ins["beta"],
-        scale=128**-0.5,
-        cu_seqlens=cu_seqlens,
-        safe_gate=True,
-        use_qk_l2norm_in_kernel=True,
-        transpose_state_layout=True,
-    )
+    with _cpu_process() if device == "cpu" else contextlib.nullcontext():
+        o, final_state = fn(
+            q=ins["q"],
+            k=ins["k"],
+            v=ins["v"],
+            g=gate,
+            beta=ins["beta"],
+            scale=128**-0.5,
+            cu_seqlens=cu_seqlens,
+            safe_gate=True,
+            use_qk_l2norm_in_kernel=True,
+            transpose_state_layout=True,
+        )
     assert final_state is None
     o.backward(ins["grad"])
     grads = {name: ins[name].grad for name in ("q", "k", "v", "g_raw", "beta", "A_log", "dt_bias")}
@@ -313,37 +335,34 @@ def _bf16_regime_reference(x: torch.Tensor, g: torch.Tensor, weight: torch.Tenso
 
 
 class TestNpuImplSelected:
-    """XTUNER_KDA_BACKEND matrix and the unset fallback to the device helper."""
+    """XTUNER_KDA_BACKEND resolution through the pure resolver behind the import-time latch."""
 
-    def test_env_npu_selects_npu_backend(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("XTUNER_KDA_BACKEND", "npu")
-        assert npu_impl_selected() is True
+    def test_env_npu_selects_npu_backend(self) -> None:
+        assert _resolve_npu_impl_selected(_resolve_backend("npu"), "cpu") is True
 
-    def test_env_fla_selects_fla_backend(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("XTUNER_KDA_BACKEND", "fla")
-        assert npu_impl_selected() is False
+    def test_env_fla_selects_fla_backend(self) -> None:
+        assert _resolve_npu_impl_selected(_resolve_backend("fla"), "npu") is False
 
-    def test_env_junk_selects_fla_backend(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("XTUNER_KDA_BACKEND", "cuda")
-        assert npu_impl_selected() is False
+    def test_env_junk_raises(self) -> None:
+        # A junk value used to silently select the fla reference face (quietly flipping A/B
+        # arms); the contract now raises instead.
+        with pytest.raises(ValueError, match="XTUNER_KDA_BACKEND"):
+            _resolve_backend("cuda")
 
-    def test_env_value_is_case_and_space_insensitive(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("XTUNER_KDA_BACKEND", "  NPU ")
-        assert npu_impl_selected() is True
-        monkeypatch.setenv("XTUNER_KDA_BACKEND", "Fla")
-        assert npu_impl_selected() is False
+    def test_env_value_is_case_and_space_insensitive(self) -> None:
+        assert _resolve_backend("  NPU ") == "npu"
+        assert _resolve_backend("Fla") == "fla"
 
-    def test_unset_falls_back_to_device_helper(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.delenv("XTUNER_KDA_BACKEND", raising=False)
-        monkeypatch.setattr("xtuner.v1.utils.get_device", lambda: "npu")
-        assert npu_impl_selected() is True
-        monkeypatch.setattr("xtuner.v1.utils.get_device", lambda: "cpu")
-        assert npu_impl_selected() is False
+    def test_unset_falls_back_to_device_helper(self) -> None:
+        assert _resolve_npu_impl_selected(_resolve_backend(None), "npu") is True
+        assert _resolve_npu_impl_selected(_resolve_backend(None), "cpu") is False
 
-    def test_unset_returns_bool_without_device_mocking(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        # No dependence on what the accelerator actually is: the contract is only "a bool".
-        monkeypatch.delenv("XTUNER_KDA_BACKEND", raising=False)
-        assert isinstance(npu_impl_selected(), bool)
+    def test_import_time_latch_matches_resolver(self) -> None:
+        # Wiring: the module-level latch equals the resolver applied to the real process env.
+        import os
+
+        expected = _resolve_npu_impl_selected(_resolve_backend(os.getenv("XTUNER_KDA_BACKEND")), npu_backend._DEVICE)
+        assert npu_impl_selected() is expected
 
 
 class TestGateStash:
@@ -388,10 +407,11 @@ class TestGateStash:
         gate = fused_kda_gate(t["g1"], t["A_log"], dt_bias=t["dt_bias"], lower_bound=-5.0)
         # The tiny geometry runs the eager fallback (no K=V=128 contract there) and consumes the
         # record -- so a second call on the same gate must find the stash empty.
-        o, final_state = chunk_kda(q=t["q"], k=t["k"], v=t["v"], g=gate, beta=t["beta"])
+        with _cpu_process():
+            o, final_state = chunk_kda(q=t["q"], k=t["k"], v=t["v"], g=gate, beta=t["beta"])
         assert final_state is None
         assert o.shape == t["q"].shape and o.dtype == torch.bfloat16
-        with pytest.raises(RuntimeError, match="fused_kda_gate"):
+        with _cpu_process(), pytest.raises(RuntimeError, match="fused_kda_gate"):
             chunk_kda(q=t["q"], k=t["k"], v=t["v"], g=gate, beta=t["beta"])
 
     def test_fused_recurrent_kda_shares_stash_contract(self) -> None:
@@ -432,31 +452,33 @@ class TestChunkKdaVarlen:
         cu = torch.tensor([0, 50, 96])
         ins = _constant_segment_kda("cpu", seg0=0.5, seg1=1.5)
         gate = fused_kda_gate(ins["g_raw"], ins["A_log"], dt_bias=ins["dt_bias"], lower_bound=-5.0)
-        o, _ = chunk_kda(
-            q=ins["q"],
-            k=ins["k"],
-            v=ins["v"],
-            g=gate,
-            beta=ins["beta"],
-            scale=128**-0.5,
-            cu_seqlens=cu,
-            safe_gate=True,
-            use_qk_l2norm_in_kernel=True,
-        )
+        with _cpu_process():
+            o, _ = chunk_kda(
+                q=ins["q"],
+                k=ins["k"],
+                v=ins["v"],
+                g=gate,
+                beta=ins["beta"],
+                scale=128**-0.5,
+                cu_seqlens=cu,
+                safe_gate=True,
+                use_qk_l2norm_in_kernel=True,
+            )
         # Changing ONLY the first segment's payload must leave the second segment bitwise intact.
         ins2 = _constant_segment_kda("cpu", seg0=0.25, seg1=1.5)
         gate2 = fused_kda_gate(ins2["g_raw"], ins2["A_log"], dt_bias=ins2["dt_bias"], lower_bound=-5.0)
-        o2, _ = chunk_kda(
-            q=ins2["q"],
-            k=ins2["k"],
-            v=ins2["v"],
-            g=gate2,
-            beta=ins2["beta"],
-            scale=128**-0.5,
-            cu_seqlens=cu,
-            safe_gate=True,
-            use_qk_l2norm_in_kernel=True,
-        )
+        with _cpu_process():
+            o2, _ = chunk_kda(
+                q=ins2["q"],
+                k=ins2["k"],
+                v=ins2["v"],
+                g=gate2,
+                beta=ins2["beta"],
+                scale=128**-0.5,
+                cu_seqlens=cu,
+                safe_gate=True,
+                use_qk_l2norm_in_kernel=True,
+            )
         assert torch.equal(o2[:, 50:], o[:, 50:])
         assert not torch.equal(o2[:, :50], o[:, :50])
         # And the packed output must equal the per-segment dense forwards, concatenated.
@@ -468,16 +490,17 @@ class TestChunkKdaVarlen:
             gate_seg = fused_kda_gate(
                 seg["g_raw"][:, start:end], seg["A_log"], dt_bias=seg["dt_bias"], lower_bound=-5.0
             )
-            o_seg, _ = chunk_kda(
-                q=seg["q"][:, start:end],
-                k=seg["k"][:, start:end],
-                v=seg["v"][:, start:end],
-                g=gate_seg,
-                beta=seg["beta"][:, start:end],
-                scale=128**-0.5,
-                safe_gate=True,
-                use_qk_l2norm_in_kernel=True,
-            )
+            with _cpu_process():
+                o_seg, _ = chunk_kda(
+                    q=seg["q"][:, start:end],
+                    k=seg["k"][:, start:end],
+                    v=seg["v"][:, start:end],
+                    g=gate_seg,
+                    beta=seg["beta"][:, start:end],
+                    scale=128**-0.5,
+                    safe_gate=True,
+                    use_qk_l2norm_in_kernel=True,
+                )
             parts.append(o_seg)
         assert torch.equal(o, torch.cat(parts, dim=1))
 
@@ -486,7 +509,8 @@ class TestChunkKdaVarlen:
         # not apply there), so small parity geometries work end to end.
         t = _tiny_kda_tensors()
         gate = fused_kda_gate(t["g1"], t["A_log"], dt_bias=t["dt_bias"], lower_bound=-5.0)
-        o, final_state = chunk_kda(q=t["q"], k=t["k"], v=t["v"], g=gate, beta=t["beta"], scale=0.5)
+        with _cpu_process():
+            o, final_state = chunk_kda(q=t["q"], k=t["k"], v=t["v"], g=gate, beta=t["beta"], scale=0.5)
         assert final_state is None
         assert o.shape == t["v"].shape
 
@@ -583,14 +607,16 @@ class TestCausalConv1d:
         channels, seq_len, width = 32, 40, 4
         x = torch.randn(2, seq_len, channels, dtype=torch.bfloat16)
         weight = torch.randn(channels, width, dtype=torch.bfloat16) * 0.1
-        y, final_state = causal_conv1d(x, weight, None, "silu")
+        with _cpu_process():
+            y, final_state = causal_conv1d(x, weight, None, "silu")
+            y_raw, _ = causal_conv1d(x, weight, None, None)
         assert final_state is None
         assert y.shape == x.shape and y.dtype == torch.bfloat16
         # B>1 goes down the dense path; against both the F.conv1d spelling and the fp32 window sum.
         assert torch.equal(y, _dense_conv_formula(x, weight, None, "silu"))
         _assert_parity(y, _causal_conv_reference(x, weight, None, "silu"), "conv", atol=8e-3)
         # activation=None must skip the silu.
-        y_raw, _ = causal_conv1d(x, weight, None, None)
+        assert torch.equal(y_raw, _dense_conv_formula(x, weight, None, None))
         assert torch.equal(y_raw, _dense_conv_formula(x, weight, None, None))
 
     def test_cpu_varlen_segments_never_cross_boundaries(self) -> None:
@@ -599,7 +625,8 @@ class TestCausalConv1d:
         x = torch.randn(1, seq_len, channels, dtype=torch.bfloat16)
         weight = torch.randn(channels, width, dtype=torch.bfloat16) * 0.1
         cu = torch.tensor([0, 40, 100])
-        y, _ = causal_conv1d(x, weight, None, "silu", cu_seqlens=cu)
+        with _cpu_process():
+            y, _ = causal_conv1d(x, weight, None, "silu", cu_seqlens=cu)
         per_seg = torch.cat(
             [_dense_conv_formula(x[:, start:end], weight, None, "silu") for start, end in ((0, 40), (40, 100))], dim=1
         )
@@ -651,8 +678,9 @@ class TestCausalConv1d:
         channels, seq_len, width = 8, 12, 4
         x = torch.randn(1, seq_len, channels, dtype=torch.bfloat16)
         weight = torch.randn(channels, width, dtype=torch.bfloat16) * 0.1
-        y_flat, _ = causal_conv1d(x, weight, None, "silu")
-        y_3d, _ = causal_conv1d(x, weight.unsqueeze(1), None, "silu")
+        with _cpu_process():
+            y_flat, _ = causal_conv1d(x, weight, None, "silu")
+            y_3d, _ = causal_conv1d(x, weight.unsqueeze(1), None, "silu")
         assert torch.equal(y_flat, y_3d)
 
 
@@ -664,7 +692,8 @@ class TestRmsNormGated:
         x = torch.randn(2, 16, 64, dtype=torch.float32)
         g = torch.randn(2, 16, 64, dtype=torch.float32)
         weight = torch.rand(64, dtype=torch.float32) + 0.5
-        y = rms_norm_gated(x, g, weight)
+        with _cpu_process():
+            y = rms_norm_gated(x, g, weight)
         assert y.dtype == torch.float32
         assert torch.equal(y, _rms_reference(x, g, weight))
 
@@ -673,7 +702,8 @@ class TestRmsNormGated:
         x = torch.randn(2, 16, 64, dtype=torch.bfloat16)
         g = torch.randn(2, 16, 64, dtype=torch.bfloat16)
         weight = torch.rand(64, dtype=torch.float32) + 0.5
-        y = rms_norm_gated(x, g, weight)
+        with _cpu_process():
+            y = rms_norm_gated(x, g, weight)
         assert y.dtype == torch.bfloat16
         assert torch.equal(y, _rms_reference(x, g, weight))
 
@@ -699,20 +729,21 @@ class TestRmsNormGated:
     def test_npu_fp32_matches_cpu_reference(self, monkeypatch: pytest.MonkeyPatch) -> None:
         # Not bit-exact: npu_rms_norm reduces in a different order (observed 1 fp32 ulp), so the
         # budget here is 1e-6 rather than bitwise equality.
-        monkeypatch.setenv("XTUNER_NPU_FUSED_GATED_NORM", "0")
+        monkeypatch.setattr(npu_backend, "_FUSED_GATED_NORM", False)
         torch.manual_seed(9)
         x = torch.randn(2, 64, 256, dtype=torch.float32)
         g = torch.randn(2, 64, 256, dtype=torch.float32)
         weight = torch.rand(256, dtype=torch.float32) + 0.5
         y_npu = rms_norm_gated(x.to("npu"), g.to("npu"), weight.to("npu"))
-        y_cpu = rms_norm_gated(x, g, weight)
+        with _cpu_process():
+            y_cpu = rms_norm_gated(x, g, weight)
         assert y_npu.dtype == torch.float32
         _assert_parity(y_npu, y_cpu, "rms fp32", atol=1e-6)
 
     @pytest.mark.gpu
     @requires_npu
     def test_npu_bf16_regime_within_two_ulp_of_fp32_regime(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("XTUNER_NPU_FUSED_GATED_NORM", "1")
+        monkeypatch.setattr(npu_backend, "_FUSED_GATED_NORM", True)
         torch.manual_seed(10)
         x = torch.randn(2, 64, 256, dtype=torch.bfloat16)
         g = torch.randn(2, 64, 256, dtype=torch.bfloat16)
@@ -730,9 +761,9 @@ class TestRmsNormGated:
         x = torch.randn(2, 32, 128, dtype=torch.bfloat16)
         g = torch.randn(2, 32, 128, dtype=torch.bfloat16)
         weight = torch.rand(128, dtype=torch.float32) + 0.5
-        monkeypatch.setenv("XTUNER_NPU_FUSED_GATED_NORM", "0")
+        monkeypatch.setattr(npu_backend, "_FUSED_GATED_NORM", False)
         y_env0 = rms_norm_gated(x.to("npu"), g.to("npu"), weight.to("npu"))
-        monkeypatch.setenv("XTUNER_NPU_FUSED_GATED_NORM", "1")
+        monkeypatch.setattr(npu_backend, "_FUSED_GATED_NORM", True)
         y_env1 = rms_norm_gated(x.to("npu"), g.to("npu"), weight.to("npu"))
         y_fp32_regime = rms_norm_gated(x.float().to("npu"), g.float().to("npu"), weight.to("npu")).to(torch.bfloat16)
         # env=0 routes the bf16 input through the fp32 regime, bit-for-bit.
@@ -799,10 +830,11 @@ class TestBackendModules:
 
 
 class TestGetterDispatch:
-    """With XTUNER_KDA_BACKEND=npu the three getters hand out the npu_backend implementations."""
+    """The getters hand out the npu_backend implementations when the backend latch
+    (``npu_backend._NPU_IMPL_SELECTED``, resolved once at import) selects the npu arm."""
 
-    def test_getters_return_npu_backend_impls_when_env_npu(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("XTUNER_KDA_BACKEND", "npu")
+    def test_getters_return_npu_backend_impls_when_latch_npu(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(npu_backend, "_NPU_IMPL_SELECTED", True)
         assert get_chunk_kda_fn() is npu_backend.chunk_kda
         assert get_fused_kda_gate_fn() is npu_backend.fused_kda_gate
         assert get_causal_conv1d_fn() is npu_backend.causal_conv1d

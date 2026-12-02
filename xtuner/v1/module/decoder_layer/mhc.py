@@ -245,8 +245,6 @@ def hc_pre(
     # gates are evaluated here (process device + env + kernel contract); the ops
     # entries are pure fused and the eager chains below are the reference faces.
     # hc_fn is pinned fp32 (fp32_param_names): both faces consume the fp32 master uncast.
-    if x_flat.device.type != _MHC_FUSED_DEVICE:
-        raise ValueError(f"mHC inputs must live on the process device ({_MHC_FUSED_DEVICE}), got {x_flat.device.type}")
     x2d = x_flat.reshape(-1, x_flat.size(-1))
     fused_mixes = None
     if (
@@ -332,10 +330,6 @@ def hc_post(x: Tensor, residual: Tensor, post: Tensor, comb: Tensor) -> Tensor:
             "XTUNER_USE_MHC_KERNELS=1 requests the DeepSeek TileKernels mhc backend, which "
             "has not been ported to this branch yet (see doc/progress.md F4). Unset the env "
             "var to use the default Triton-fused / eager hc_post."
-        )
-    if residual.device.type != _MHC_FUSED_DEVICE:
-        raise ValueError(
-            f"mHC inputs must live on the process device ({_MHC_FUSED_DEVICE}), got {residual.device.type}"
         )
     if _MHC_FUSED_DEVICE == "npu":
         # Process-level routing (import-time ``get_device``): the NPU arm must return

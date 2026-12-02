@@ -290,9 +290,9 @@ class TestGatedActFuseGating:
     """门控矩阵与 CPU 回退：servable 判定、非 NPU 下必走 eager 且逐位一致。"""
 
     def test_gated_ok_condition_matrix(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """``_gated_fused_ok`` 纯条件分支（patch _NPU_AVAILABLE/_fused_device_ok）：基线 True、各退化输入 False。"""
+        """``_gated_fused_ok`` 纯条件分支（patch _NPU_AVAILABLE/_DEVICE）：基线 True、各退化输入 False。"""
         monkeypatch.setattr(af, "_NPU_AVAILABLE", True)
-        monkeypatch.setattr(af, "_fused_device_ok", lambda t: True)
+        monkeypatch.setattr(af, "_DEVICE", "npu")
         gate = torch.zeros(4, 512, dtype=torch.bfloat16)
         up = torch.zeros(4, 512, dtype=torch.bfloat16)
         assert af._gated_fused_ok(gate, up) is True
@@ -315,9 +315,9 @@ class TestGatedActFuseGating:
         assert af._gated_fused_ok(n0, n0.clone()) is False
 
     def test_fused_layout_ok_condition_matrix(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """``_fused_layout_ok`` 纯条件分支（patch _NPU_AVAILABLE/_fused_device_ok）：基线 True、各退化输入 False。"""
+        """``_fused_layout_ok`` 纯条件分支（patch _NPU_AVAILABLE/_DEVICE）：基线 True、各退化输入 False。"""
         monkeypatch.setattr(af, "_NPU_AVAILABLE", True)
-        monkeypatch.setattr(af, "_fused_device_ok", lambda t: True)
+        monkeypatch.setattr(af, "_DEVICE", "npu")
         x = torch.zeros(4, 1024, dtype=torch.bfloat16)
         assert af._fused_layout_ok(x, -1) is True
         assert af._fused_layout_ok(x, x.dim() - 1) is True
@@ -344,12 +344,10 @@ class TestGatedActFuseGating:
         assert fn_off.__qualname__ == "get_gated_act_fn.<locals>.<lambda>"
 
     def test_gated_ok_unpatched_availability(self) -> None:
-        """未 patch 的真实 _NPU_AVAILABLE 语义：NPU 盒上 NPU 张量 True、CPU 盒 False；
-        CPU 驻留张量在 NPU 盒上也 False（门控含张量级 device 检查，防 host 指针进 NPU 后端）。"""
+        """未 patch 的真实语义：门控只看进程 latch（设备/可用性），不读张量设备；
+        外来设备张量由 kernel launch 自身报错（崩溃即契约）。"""
         gate = torch.zeros(4, 512, dtype=torch.bfloat16, device=DEVICE)
         assert af._gated_fused_ok(gate, gate.clone()) == (DEVICE == "npu")
-        gate_cpu = torch.zeros(4, 512, dtype=torch.bfloat16)
-        assert not af._gated_fused_ok(gate_cpu, gate_cpu.clone())
         x = torch.zeros(4, 1024, dtype=torch.bfloat16, device=DEVICE)
         assert af._fused_layout_ok(x, -1) == (DEVICE == "npu")
 
@@ -357,8 +355,6 @@ class TestGatedActFuseGating:
         """同上，fused 布局门控（与上一断言互为冗余守卫，防条件重排回归）。"""
         x = torch.zeros(4, 1024, dtype=torch.bfloat16, device=DEVICE)
         assert af._fused_layout_ok(x, -1) == (DEVICE == "npu")
-        x_cpu = torch.zeros(4, 1024, dtype=torch.bfloat16)
-        assert not af._fused_layout_ok(x_cpu, -1)
 
     def test_get_gated_act_fn_non_npu_not_fused(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """非 NPU 条件（patch _NPU_AVAILABLE=False）下 get_gated_act_fn 返回 plain lambda：与 eager 链逐位、未派发。"""

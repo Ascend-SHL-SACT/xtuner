@@ -131,8 +131,6 @@ from torch import Tensor
 from torch.autograd.function import once_differentiable
 from torch.distributed.tensor import DTensor
 
-from xtuner.v1.utils.device import get_device
-
 
 __all__ = [
     "MHC_COLLAPSE_FUSED",
@@ -244,10 +242,6 @@ _MAX_PROGS_FALLBACK = 24  # long-running production cap (aicore physical block c
 # applies it to the generic face only (hc4 keeps the base behaviour at any size).
 COLLAPSE_MIN_GENERIC_WORK = 2048
 _TRITON_MAX_PROGS: list[int | None] = [None]  # probe-resolved cap; None -> _MAX_PROGS
-# Process-level device latch (same one-shot get_device() as the decoder layer's
-# _MHC_FUSED_DEVICE): op entries raise on tensors from any other device -- they
-# would otherwise reach the triton launchers as silent corruption.
-_MHC_DEVICE = get_device()
 _COMBINE_BLOCK_T = 8  # token rows per combine tile ([BLOCK_T, BLOCK_D] fp32 tiles)
 _COMBINE_BLOCK_D = 256  # feature tile of the combine kernels (14 live tiles ~= 112 KB UB)
 
@@ -2656,8 +2650,6 @@ def hc_combine(
     Returns:
         torch.Tensor: Updated streams ``[B, S, H, D]``.
     """
-    if res.device.type != _MHC_DEVICE:
-        raise ValueError(f"mHC fused inputs must live on the process device ({_MHC_DEVICE}), got {res.device.type}")
     # Native arm keeps the full precondition set the triton face self-heals around:
     # the external op takes hc4/bf16/fold-consistent/contiguous tensors only, and a
     # rejection inside it latches the triton fallback for the whole process.
@@ -2704,9 +2696,5 @@ def hc_collapse(pre: torch.Tensor, streams: torch.Tensor) -> torch.Tensor:
     Returns:
         torch.Tensor: Collapsed sublayer input ``[B, S, D]``.
     """
-    if streams.device.type != _MHC_DEVICE:
-        raise ValueError(
-            f"mHC fused inputs must live on the process device ({_MHC_DEVICE}), got {streams.device.type}"
-        )
     _resolve_max_progs(streams.device)
     return _HcCollapseFunction.apply(pre, streams)

@@ -7,6 +7,8 @@ import triton
 import triton.language as tl
 from torch.nn import functional as F
 
+from xtuner.v1.utils.device import get_device
+
 
 # Persistent-grid cap, at the aiv-mode physical block count (48): binaries compiled
 # WITH TRITON_ALL_BLOCKS_PARALLEL=1 replay correctly past the physical count (see
@@ -21,30 +23,17 @@ try:
 except (ImportError, AttributeError):  # pragma: no cover - CPU-only environments
     _NPU_AVAILABLE = False
 
+# Process-level device family, judged exactly once per process (the same latch as the mHC
+# family): every fused-vs-eager dispatch condition keys on this constant -- no per-call
+# tensor-device reads (a foreign-device tensor fails loudly at the kernel launch instead).
+_DEVICE = get_device()
+
 # Face gate, resolved once at import (never on the hot path): ``XTUNER_MOE_GATED_ACT_FORCE_EAGER=1``
 # pins BOTH clamped-SwiGLU faces to their eager chains (the alignment-anchor faces) --
 # ``get_gated_act_fn``'s separate-projection triton kernel and the fused-projection
 # ``npu_clamped_swiglu_bitexact`` kernel -- the arm switch for training-level face A/Bs.
 # Unset keeps the production dispatch byte-identical.
 _GATED_ACT_FORCE_EAGER = os.environ.get("XTUNER_MOE_GATED_ACT_FORCE_EAGER", "0") == "1"
-
-
-def _fused_device_ok(t: torch.Tensor) -> bool:
-    """Per-tensor device gate for the fused kernels.
-
-    ``_NPU_AVAILABLE`` alone is a machine-level property: a CPU-resident tensor on an NPU
-    box would pass it and reach the triton NPU backend with a host pointer -- a hard launch
-    failure instead of the eager fallback. Same convention as ``xtuner.v1.ops.mhc_fused`` (norm-linear and
-    stream-combine). A separate helper (not an inline ``device.type`` check) so the
-    CPU-box condition-matrix tests can patch it alongside ``_NPU_AVAILABLE``.
-
-    Args:
-        t (torch.Tensor): Candidate operand.
-
-    Returns:
-        bool: Whether ``t`` lives on an NPU device.
-    """
-    return t.device.type == "npu"
 
 
 @triton.jit
@@ -262,8 +251,7 @@ def _gated_fused_ok(gate: torch.Tensor, up: torch.Tensor) -> bool:
     """
     return (
         _NPU_AVAILABLE
-        and _fused_device_ok(gate)
-        and _fused_device_ok(up)
+        and _DEVICE == "npu"
         and gate.dtype == torch.bfloat16
         and up.dtype == torch.bfloat16
         and gate.shape == up.shape
@@ -485,8 +473,7 @@ def _fused_layout_ok(fused_x: torch.Tensor, split_dim: int) -> bool:
     """
     return (
         _NPU_AVAILABLE
-        # Per-tensor device check, same rationale as _gated_fused_ok.
-        and _fused_device_ok(fused_x)
+        and _DEVICE == "npu"
         and split_dim in (-1, fused_x.dim() - 1)
         and fused_x.dtype == torch.bfloat16
         and fused_x.is_contiguous()

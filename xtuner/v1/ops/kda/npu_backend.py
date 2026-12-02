@@ -35,6 +35,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from xtuner.v1.utils.device import get_device
+
 
 __all__ = [
     "FusedRMSNormGated",
@@ -49,9 +51,40 @@ __all__ = [
 
 _BACKEND_ENV = "XTUNER_KDA_BACKEND"
 
+
+def _resolve_backend(raw: str | None) -> str | None:
+    """Normalize/validate the ``XTUNER_KDA_BACKEND`` env value (pure; the import-time latch
+    applies it to the process env).
+
+    An unrecognized value would otherwise silently select the fla reference face and quietly
+    flip A/B arms -- raise instead.
+    """
+    backend = raw.strip().lower() if raw and raw.strip() else None
+    if backend is not None and backend not in ("npu", "fla"):
+        raise ValueError(f"{_BACKEND_ENV} must be 'npu' or 'fla', got {raw!r}")
+    return backend
+
+
+# Knobs resolved once at import (repo-wide convention: no per-call env reads; A/B arms are
+# switched per process, not mid-run).
+_backend = _resolve_backend(os.getenv(_BACKEND_ENV))
+
+# Process-level device family, judged exactly once per process (same latch as the mHC
+# family): every dispatch condition keys on this constant -- no per-call tensor-device
+# reads anywhere in the family.
+_DEVICE = get_device()
+_NPU_IMPL_SELECTED = (_backend == "npu") if _backend is not None else (_DEVICE == "npu")
+# Gated-norm face: XTUNER_NPU_FUSED_GATED_NORM=0 pins rms_norm_gated to the fp32 regime.
+_FUSED_GATED_NORM = os.environ.get("XTUNER_NPU_FUSED_GATED_NORM", "1") == "1"
+
 # Debug/A-B switch: XTUNER_KDA_CHUNK_FORCE_EAGER=1 forces the fp32 torch chunk face even at
 # servable shapes (face-alignment arms, small-memory replays); never for production.
 _KDA_CHUNK_FORCE_EAGER = os.environ.get("XTUNER_KDA_CHUNK_FORCE_EAGER", "0") == "1"
+
+
+def _resolve_npu_impl_selected(backend: str | None, device: str) -> bool:
+    """Resolution rule behind :func:`npu_impl_selected` (kept pure for the env matrix tests)."""
+    return backend == "npu" if backend is not None else device == "npu"
 
 
 class _GateBundle(TypedDict):
@@ -70,19 +103,15 @@ _GATE_BUNDLE: _GateBundle | None = None
 def npu_impl_selected() -> bool:
     """Whether the KDA operator surface should resolve to the NPU (fla_npu) backend.
 
-    Set ``XTUNER_KDA_BACKEND`` to force a backend: ``npu`` selects this module, ``fla`` selects
-    the original fla imports. Unset, the decision falls to the current accelerator (NPU -> this
-    backend, anything else -> fla).
+    ``XTUNER_KDA_BACKEND`` forces a backend: ``npu`` selects this module, ``fla`` selects
+    the original fla imports; an unrecognized value raises at import. Unset, the decision
+    falls to the process device (NPU -> this backend, anything else -> fla). Resolved once
+    at import -- the env is never re-read at call time.
 
     Returns:
         bool: Whether the NPU backend is selected.
     """
-    backend = os.getenv(_BACKEND_ENV, "").strip().lower()
-    if backend:
-        return backend == "npu"
-    from xtuner.v1.utils import get_device
-
-    return get_device() == "npu"
+    return _NPU_IMPL_SELECTED
 
 
 @torch._dynamo.disable
@@ -193,7 +222,7 @@ def _chunk_kda_core(
     # K=V=128 head dim -- the published GLM-5.3-Flash geometry. Anything else (fp32 tests,
     # eager parity checks) runs the eager torch path in place.
     use_ascendc = (
-        q.device.type == "npu"
+        _DEVICE == "npu"
         and q.dtype in (torch.float16, torch.bfloat16)
         and q.shape[-1] == 128
         and v.shape[-1] == 128
@@ -402,12 +431,7 @@ def causal_conv1d(
     # The Ascend C op takes fp16/bf16 activations with a channel count divisible by 16, and
     # raises (rather than returning None) on other dtypes/channels, so those route straight to
     # the dense path.
-    if (
-        x.device.type == "npu"
-        and x.shape[0] == 1
-        and x.dtype in (torch.float16, torch.bfloat16)
-        and x.shape[-1] % 16 == 0
-    ):
+    if _DEVICE == "npu" and x.shape[0] == 1 and x.dtype in (torch.float16, torch.bfloat16) and x.shape[-1] % 16 == 0:
         from .causal_conv1d_ascendc import causal_conv1d_ascendc
 
         # The Ascend C op rejects (returns None) unsupported shapes: bias, kernel width > 4,
@@ -462,19 +486,9 @@ def rms_norm_gated(
     if residual is not None or prenorm or residual_in_fp32:
         raise NotImplementedError("the npu rms_norm_gated does not support residual/prenorm paths.")
 
-    try:
-        import torch_npu  # noqa: F401
-
-        npu_module_loaded = True
-    except ImportError:  # pragma: no cover - CPU-only environments
-        npu_module_loaded = False
-    # Key the fused regimes on the *input* device, not host availability: the module import
-    # succeeds on a mixed box while CPU tensors would fail the dispatch into npu_rms_norm.
-    npu_input = npu_module_loaded and x.device.type == "npu"
-    fused_gated_norm = os.environ.get("XTUNER_NPU_FUSED_GATED_NORM", "1") == "1"
     input_dtype = x.dtype
 
-    if npu_input and input_dtype in (torch.bfloat16, torch.float16) and fused_gated_norm:
+    if _DEVICE == "npu" and input_dtype in (torch.bfloat16, torch.float16) and _FUSED_GATED_NORM:
         from torch_npu import npu_rms_norm
 
         y = npu_rms_norm(x, weight.to(torch.float32), eps)[0]
@@ -491,7 +505,7 @@ def rms_norm_gated(
         return y * torch.sigmoid(g.to(input_dtype))
 
     x = x.to(torch.float32)
-    if npu_input:
+    if _DEVICE == "npu":
         from torch_npu import npu_rms_norm
 
         x = npu_rms_norm(x, weight.to(torch.float32), eps)[0]
