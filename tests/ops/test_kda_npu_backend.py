@@ -18,7 +18,7 @@ TestCausalConv1d
     fallback, unsupported kwargs.
 
 TestRmsNormGated
-    CPU fp32 math, NPU fp32/bf16 regimes, the ``XTUNER_NPU_FUSED_GATED_NORM`` import-time
+    CPU fp32 math, the NPU fp32-regime faces, the ``XTUNER_NPU_FUSED_GATED_NORM`` import-time
     face gate, and the unsupported-option rejections.
 
 TestBackendModules / TestGetterDispatch
@@ -305,29 +305,13 @@ def _rms_reference(x: torch.Tensor, g: torch.Tensor, weight: torch.Tensor, eps: 
     return (normed * torch.sigmoid(g.float())).to(x.dtype)
 
 
-def _bf16_ulp_distance(actual: torch.Tensor, ref: torch.Tensor) -> torch.Tensor:
-    """Per-element ULP distance between two bf16 tensors, via their int16 bit patterns.
-
-    Args:
-        actual (torch.Tensor): Candidate values (bf16).
-        ref (torch.Tensor): Reference values (bf16).
-
-    Returns:
-        torch.Tensor: Non-negative per-element ULP distance (sign-magnitude bit patterns mapped
-        onto a monotonic scale, so binade boundaries are handled exactly).
-    """
-
-    def _to_monotonic(bits: torch.Tensor) -> torch.Tensor:
-        bits = bits.to(torch.int32)
-        return torch.where(bits < 0, -32768 - bits, bits)
-
-    a = _to_monotonic(actual.contiguous().cpu().view(torch.int16))
-    e = _to_monotonic(ref.contiguous().cpu().view(torch.int16))
-    return (a - e).abs().float()
-
-
 def _bf16_regime_reference(x: torch.Tensor, g: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-    """The fused bf16 regime spelled out with the public ``torch_npu.npu_rms_norm`` op."""
+    """The former fused bf16 regime, spelled out with ``torch_npu.npu_rms_norm``.
+
+    Retained only to document the face the env knob moved away from: the default
+    face is now the fp32 regime (bitwise-equal to the pure-torch reference), so
+    this helper is expected NOT to match it.
+    """
     from torch_npu import npu_rms_norm
 
     y = npu_rms_norm(x, weight.to(torch.float32), 1e-5)[0]
@@ -685,7 +669,7 @@ class TestCausalConv1d:
 
 
 class TestRmsNormGated:
-    """rms_norm_gated: CPU fp32 math, the two NPU regimes, and the unsupported-option rejections."""
+    """rms_norm_gated: CPU fp32 math, the NPU fp32-regime faces, and the unsupported-option rejections."""
 
     def test_cpu_fp32_matches_manual_reference_bitwise(self) -> None:
         torch.manual_seed(7)
@@ -727,7 +711,7 @@ class TestRmsNormGated:
     @pytest.mark.gpu
     @requires_npu
     def test_npu_fp32_matches_cpu_reference(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        # Not bit-exact: npu_rms_norm reduces in a different order (observed 1 fp32 ulp), so the
+        # Not bit-exact: CPU and NPU lower the elementwise ops differently, so the
         # budget here is 1e-6 rather than bitwise equality.
         monkeypatch.setattr(npu_backend, "_FUSED_GATED_NORM", False)
         torch.manual_seed(9)
@@ -742,7 +726,7 @@ class TestRmsNormGated:
 
     @pytest.mark.gpu
     @requires_npu
-    def test_npu_bf16_regime_within_two_ulp_of_fp32_regime(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_npu_fused_matches_canonical_reference_bitwise(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(npu_backend, "_FUSED_GATED_NORM", True)
         torch.manual_seed(10)
         x = torch.randn(2, 64, 256, dtype=torch.bfloat16)
@@ -751,8 +735,8 @@ class TestRmsNormGated:
         y_bf16 = rms_norm_gated(x.to("npu"), g.to("npu"), weight.to("npu"))
         y_fp32_regime = rms_norm_gated(x.float().to("npu"), g.float().to("npu"), weight.to("npu")).to(torch.bfloat16)
         assert y_bf16.dtype == torch.bfloat16
-        distance = _bf16_ulp_distance(y_bf16, y_fp32_regime)
-        assert bool((distance <= 2).all()), f"max {distance.max().item()} bf16 ulp, expected <= 2"
+        # both faces are the fp32 regime now: bitwise on NPU
+        assert torch.equal(y_bf16, y_fp32_regime), "fused face diverged from the canonical reference"
 
     @pytest.mark.gpu
     @requires_npu
@@ -768,8 +752,12 @@ class TestRmsNormGated:
         y_fp32_regime = rms_norm_gated(x.float().to("npu"), g.float().to("npu"), weight.to("npu")).to(torch.bfloat16)
         # env=0 routes the bf16 input through the fp32 regime, bit-for-bit.
         assert torch.equal(y_env0, y_fp32_regime)
-        assert not torch.equal(y_env1, y_env0), "env=1 must select the fused bf16 regime"
-        assert torch.equal(y_env1, _bf16_regime_reference(x.to("npu"), g.to("npu"), weight.to("npu")))
+        # the knob is now a pure performance switch: both faces are the fp32
+        # regime and agree bit for bit on NPU
+        assert torch.equal(y_env1, y_env0), "env=1 (fused) must be bitwise-equal to env=0 (pure torch)"
+        assert not torch.equal(y_env1, _bf16_regime_reference(x.to("npu"), g.to("npu"), weight.to("npu"))), (
+            "the fp32 regime must not match the removed bf16 face"
+        )
 
 
 class TestBackendModules:

@@ -74,7 +74,8 @@ _backend = _resolve_backend(os.getenv(_BACKEND_ENV))
 # reads anywhere in the family.
 _DEVICE = get_device()
 _NPU_IMPL_SELECTED = (_backend == "npu") if _backend is not None else (_DEVICE == "npu")
-# Gated-norm face: XTUNER_NPU_FUSED_GATED_NORM=0 pins rms_norm_gated to the fp32 regime.
+# Gated-norm face: XTUNER_NPU_FUSED_GATED_NORM=0 pins rms_norm_gated to the canonical
+# pure-torch face; the default (=1) runs the fused triton kernel, bitwise-equal on NPU.
 _FUSED_GATED_NORM = os.environ.get("XTUNER_NPU_FUSED_GATED_NORM", "1") == "1"
 
 # Debug/A-B switch: XTUNER_KDA_CHUNK_FORCE_EAGER=1 forces the fp32 torch chunk face even at
@@ -445,6 +446,85 @@ def causal_conv1d(
     return y, None
 
 
+class _TorchRmsNormGatedFn(torch.autograd.Function):
+    """Canonical pure-torch gated rms-norm, bitwise-mirroring the fused triton kernel.
+
+    Every op in the forward and backward is elementwise or a last-dim
+    ``torch.sum``/``mean``, and on NPU the triton wheel lowers those to the same
+    backend intrinsics as aclnn, so this reference and ``fused_rms_norm_gated``
+    agree bit for bit on NPU. The backward is hand-written with the kernel's
+    exact op sequence and association -- autograd's own composition would route
+    intermediate reductions through opaque internal orders. ``dgamma`` is the
+    one exception: its global row reduction is accumulation-order class on both
+    sides, so it agrees only at fp32 accumulation-order distance.
+    """
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, g: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:  # noqa: ANN001
+        x32 = x.float()
+        w32 = weight.float()
+        var = (x32 * x32).mean(-1, keepdim=True)
+        rstd = torch.rsqrt(var + eps)
+        t = x32 * rstd
+        y = t * w32
+        s = torch.sigmoid(g.float())
+        out = (s * y).to(x.dtype)
+        ctx.save_for_backward(x32, w32, s, rstd)
+        return out
+
+    @staticmethod
+    def backward(  # noqa: ANN001
+        ctx, grad_out: torch.Tensor
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, None]:
+        x32, w32, s, rstd = ctx.saved_tensors
+        if not (ctx.needs_input_grad[0] or ctx.needs_input_grad[1] or ctx.needs_input_grad[2]):
+            return None, None, None, None
+        c = x32.shape[-1]
+        go32 = grad_out.float()
+        dy = go32 * s
+        t = x32 * rstd
+        y = t * w32
+        ds = go32 * y
+        dg = (ds * s * (1.0 - s)).to(grad_out.dtype) if ctx.needs_input_grad[1] else None
+        dx = None
+        if ctx.needs_input_grad[0]:
+            gyw = dy * w32
+            m = (gyw * x32).sum(-1, keepdim=True) / c
+            rr = rstd * rstd
+            dx = (gyw - x32 * (rr * m)) * rstd
+            dx = dx.to(grad_out.dtype)
+        dgamma = None
+        if ctx.needs_input_grad[2]:
+            dgamma = (dy * t).view(-1, c).sum(0)
+        return (
+            dx if ctx.needs_input_grad[0] else None,
+            dg,
+            dgamma if ctx.needs_input_grad[2] else None,
+            None,
+        )
+
+
+def torch_rms_norm_gated(x: torch.Tensor, g: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    """Canonical pure-torch gated rms-norm face (the reference implementation).
+
+    Bitwise-equal on NPU to :func:`xtuner.v1.ops.act_fn.fused_rms_norm_gated`
+    (every op is elementwise or a last-dim mean/sum, and the triton wheel lowers
+    those to the same backend intrinsics as aclnn); it is also the face served
+    on non-NPU devices. This is op-for-op the strict-fp32 eager chain, so the
+    CPU parity relationship to the MindSpeed reference is unchanged.
+
+    Args:
+        x (torch.Tensor): Input of shape ``[..., C]``.
+        g (torch.Tensor): Gate, broadcastable against ``x`` (same shape).
+        weight (torch.Tensor): Norm scale ``[C]``.
+        eps (float): Variance epsilon.
+
+    Returns:
+        torch.Tensor: Gated normed output, same dtype as ``x``.
+    """
+    return _TorchRmsNormGatedFn.apply(x, g, weight, eps)
+
+
 def rms_norm_gated(
     x: torch.Tensor,
     g: torch.Tensor,
@@ -458,11 +538,17 @@ def rms_norm_gated(
 ) -> torch.Tensor:
     """RMSNorm followed by a sigmoid gate (fla ``rms_norm_gated`` surface).
 
-    Port of the q35-validated ``Glm53RMSNormGated``: on NPU the norm runs through
-    ``torch_npu.npu_rms_norm`` in two dtype regimes selected by ``XTUNER_NPU_FUSED_GATED_NORM``
-    (default on) -- the bf16 regime keeps the activation in bf16 in and out of the kernel with
-    fp32 gamma/rstd inside, and the fp32 regime (env ``0``) matches the MindSpeed reference
-    within 1e-6 on the CPU parity suite (not bitwise). Elsewhere a strict fp32 eager norm runs.
+    Port of the q35-validated ``Glm53RMSNormGated``: on NPU the default face
+    (``XTUNER_NPU_FUSED_GATED_NORM`` on) runs the whole chain fused into one
+    triton kernel per direction, bitwise-equal on NPU to the canonical pure-torch
+    face (:func:`torch_rms_norm_gated`) served by env ``0`` and by non-NPU
+    devices -- flipping the knob is numerically a no-op. Any norm-axis width and
+    bf16/fp16/fp32 inputs are fused; inputs the fused kernel cannot serve
+    (structurally broken shapes) fall back to the pure-torch face. The
+    pure-torch face is op-for-op the strict-fp32 eager chain that matches the
+    MindSpeed reference within 1e-6 on the CPU parity suite (not bitwise);
+    ``dgamma`` agrees at fp32 accumulation-order distance (the global row
+    reduction is order-opaque on both sides).
 
     Args:
         x (torch.Tensor): Input of shape ``[..., D]``.
@@ -486,35 +572,14 @@ def rms_norm_gated(
     if residual is not None or prenorm or residual_in_fp32:
         raise NotImplementedError("the npu rms_norm_gated does not support residual/prenorm paths.")
 
-    input_dtype = x.dtype
-
-    if _DEVICE == "npu" and input_dtype in (torch.bfloat16, torch.float16) and _FUSED_GATED_NORM:
-        from torch_npu import npu_rms_norm
-
-        y = npu_rms_norm(x, weight.to(torch.float32), eps)[0]
-        # Fused bf16 ``y * sigmoid(g)`` (one triton kernel per direction) replaces the
-        # aclnn Cast+Sigmoid+Mul chain of the o_norm gate. The fused kernel ships in
-        # ``xtuner/v1/ops/act_fn`` (gated-act-fuse feature); look it up defensively so
-        # this backend stays self-contained when that feature is absent, falling back to
-        # the same eager ``y * sigmoid(g)`` chain the fused op itself uses off-NPU.
+    if _DEVICE == "npu" and _FUSED_GATED_NORM:
         import xtuner.v1.ops.act_fn as _act_fn
 
-        _fused_sigmoid_mul = getattr(_act_fn, "fused_sigmoid_mul", None)
-        if _fused_sigmoid_mul is not None:
-            return _fused_sigmoid_mul(y, g.to(input_dtype))
-        return y * torch.sigmoid(g.to(input_dtype))
+        weight32 = weight.to(torch.float32)
+        if _act_fn.rms_norm_gated_fusable(x, g, weight32):
+            return _act_fn.fused_rms_norm_gated(x, g, weight32, eps)
 
-    x = x.to(torch.float32)
-    if _DEVICE == "npu":
-        from torch_npu import npu_rms_norm
-
-        x = npu_rms_norm(x, weight.to(torch.float32), eps)[0]
-    else:
-        # Strict FP32 norm (do not downcast on the weights).
-        variance = x.pow(2).mean(-1, keepdim=True)
-        x = x * torch.rsqrt(variance + eps)
-        x = weight.to(torch.float32) * x
-    return (x * torch.sigmoid(g.to(torch.float32))).to(input_dtype)
+    return torch_rms_norm_gated(x, g, weight, eps)
 
 
 class FusedRMSNormGated(nn.Module):

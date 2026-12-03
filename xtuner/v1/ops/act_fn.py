@@ -151,94 +151,6 @@ def _clamped_silu_mul_bwd_kernel(
         tl.store(du_ptr + r64 * DUS + DU_OFF + cols[None, :], du.to(du_ptr.dtype.element_ty), mask=rmask[:, None])
 
 
-@triton.jit
-def _sigmoid_mul_fwd_kernel(
-    y_ptr,
-    g_ptr,
-    o_ptr,
-    R,
-    C,
-    YS,
-    GS,
-    OS,
-    BR: tl.constexpr,
-    BC: tl.constexpr,
-):
-    """out = y * sigmoid(g), one pass.
-
-    Serves the GLM-5.3 KDA ``o_norm`` gate: the eager chain materializes a bf16
-    sigmoid result between aclnnSigmoid and aclnnMul, so the kernel reproduces
-    that rounding point (fp32 sigmoid from bf16 ``g``, bf16 round of the
-    sigmoid result, fp32 multiply, bf16 store) to match bit for bit.
-    """
-    pid = tl.program_id(0)
-    nprogs = tl.num_programs(0)
-    c_tiles = C // BC
-    r_off = tl.arange(0, BR)
-    c_off = tl.arange(0, BC)
-    for t in range(pid, tl.cdiv(R, BR) * c_tiles, nprogs):
-        rt = t // c_tiles
-        ct = t % c_tiles
-        rows = rt * BR + r_off
-        rmask = rows < R
-        cols = ct * BC + c_off
-        r64 = rows[:, None].to(tl.int64)
-        y = tl.load(y_ptr + r64 * YS + cols[None, :], mask=rmask[:, None], other=0.0).to(tl.float32)
-        g = tl.load(g_ptr + r64 * GS + cols[None, :], mask=rmask[:, None], other=0.0).to(tl.float32)
-        s = tl.sigmoid(g)
-        # mirror the eager chain's materialized bf16 sigmoid output before the mul
-        s = s.to(tl.bfloat16).to(tl.float32)
-        tl.store(o_ptr + r64 * OS + cols[None, :], (s * y).to(o_ptr.dtype.element_ty), mask=rmask[:, None])
-
-
-@triton.jit
-def _sigmoid_mul_bwd_kernel(
-    y_ptr,
-    g_ptr,
-    dout_ptr,
-    dy_ptr,
-    dg_ptr,
-    R,
-    C,
-    YS,
-    GS,
-    DYS,
-    DGS,
-    BR: tl.constexpr,
-    BC: tl.constexpr,
-):
-    """Backward of the fused sigmoid gate ``y * sigmoid(g)``.
-
-    Mirrors the eager autograd chain: aclnnMulBackward produces a bf16
-    ``dout * y`` that feeds aclnnSigmoidBackward, which takes the bf16 forward
-    sigmoid output ``s`` as its ``y`` input and computes ``ds * s * (1 - s)``
-    in fp32 (bf16 store). ``s`` is recomputed from ``g`` with the same bf16
-    round as the forward's materialized intermediate; ``dg`` and ``dy`` are
-    stored bf16.
-    """
-    pid = tl.program_id(0)
-    nprogs = tl.num_programs(0)
-    c_tiles = C // BC
-    r_off = tl.arange(0, BR)
-    c_off = tl.arange(0, BC)
-    for t in range(pid, tl.cdiv(R, BR) * c_tiles, nprogs):
-        rt = t // c_tiles
-        ct = t % c_tiles
-        rows = rt * BR + r_off
-        rmask = rows < R
-        cols = ct * BC + c_off
-        r64 = rows[:, None].to(tl.int64)
-        y = tl.load(y_ptr + r64 * YS + cols[None, :], mask=rmask[:, None], other=0.0).to(tl.float32)
-        g = tl.load(g_ptr + r64 * GS + cols[None, :], mask=rmask[:, None], other=0.0).to(tl.float32)
-        dout = tl.load(dout_ptr + r64 * C + cols[None, :], mask=rmask[:, None], other=0.0).to(tl.float32)
-        s = tl.sigmoid(g).to(tl.bfloat16).to(tl.float32)
-        ds = (dout * y).to(tl.bfloat16).to(tl.float32)
-        dg = ds * s * (1.0 - s)
-        dy = dout * s
-        tl.store(dy_ptr + r64 * DYS + cols[None, :], dy.to(dy_ptr.dtype.element_ty), mask=rmask[:, None])
-        tl.store(dg_ptr + r64 * DGS + cols[None, :], dg.to(dg_ptr.dtype.element_ty), mask=rmask[:, None])
-
-
 def _gated_fused_ok(gate: torch.Tensor, up: torch.Tensor) -> bool:
     """Gate for the fused separate-gate/up path: NPU, bf16, contiguous, C % 512 == 0.
 
@@ -348,116 +260,370 @@ def _fused_gated_clamped_silu(
     return _act
 
 
-def _sigmoid_mul_bc(c: int) -> int | None:
-    """Largest tile width in {512, 256, 128, 64} (all pow2) dividing ``c``.
+def _rms_norm_gated_bc(c: int) -> int:
+    """Pow2 tile width for the norm axis ``c``, capped at 512 lanes per tile.
+
+    Wider axes loop over column tiles inside the kernel, so every width is
+    served; narrower axes are masked inside the tile.
 
     Args:
-        c (int): Last-dim width of the sigmoid-gate operands.
+        c (int): Norm-axis width (positive).
 
     Returns:
-        int | None: The tile width, or ``None`` when ``c`` is not divisible by
-        any supported pow2 width (the caller falls back to eager).
+        int: The per-tile width.
     """
-    for bc in (512, 256, 128, 64):
-        if c % bc == 0:
-            return bc
-    return None
+    bc = 64
+    while bc < c and bc < 512:
+        bc *= 2
+    return bc
 
 
-def _sigmoid_mul_ok(y: torch.Tensor, g: torch.Tensor) -> bool:
-    """Gate for the fused sigmoid gate: NPU, bf16, contiguous, same shape.
+def _rms_norm_gated_br(bc: int) -> int:
+    return max(8, 4096 // bc)
+
+
+def rms_norm_gated_fusable(x: torch.Tensor, g: torch.Tensor, weight: torch.Tensor) -> bool:
+    """Public gate: whether the fully fused kernel can serve this triple.
 
     Args:
-        y (torch.Tensor): Normed input ``[..., C]``.
-        g (torch.Tensor): Gate, same shape as ``y``.
+        x (torch.Tensor): Input ``[..., C]`` (bf16, fp16 or fp32).
+        g (torch.Tensor): Gate, same shape and dtype as ``x``.
+        weight (torch.Tensor): Norm scale ``[C]`` (fp32).
 
     Returns:
-        bool: Whether :class:`_SigmoidMulFn` can serve the pair.
+        bool: Whether :func:`fused_rms_norm_gated` can serve the triple.
+    """
+    return _rms_norm_gated_ok(x, g, weight)
+
+
+@triton.jit
+def _rms_norm_gated_fwd_kernel(
+    x_ptr,
+    g_ptr,
+    w_ptr,
+    o_ptr,
+    R,
+    C: tl.constexpr,
+    XS,
+    GS,
+    OS,
+    eps,
+    BR: tl.constexpr,
+    BC: tl.constexpr,
+):
+    """out = (sigmoid(g) * rmsnorm(x)).to(store dtype), fp32 regime, full fusion.
+
+    Serves the GLM-5.3 KDA ``o_norm`` gate: ``x`` is upcast in-register, the
+    fp32 rms-norm row reduction runs in-kernel, and the gated result rounds once
+    at the store -- the canonical pure-torch chain in one kernel with no fp32
+    intermediate round-trips. Norm axes fitting one tile take the single-pass
+    branch (production); wider axes loop over column tiles with a sequential
+    cross-tile reduction (deterministic, near-bitwise vs the canonical chain).
+    """
+    pid = tl.program_id(0)
+    nprogs = tl.num_programs(0)
+    r_off = tl.arange(0, BR)
+    cols = tl.arange(0, BC)
+    cmask = cols < C
+    n_tiles = (C + BC - 1) // BC
+    w = tl.load(w_ptr + cols, mask=cmask, other=0.0).to(tl.float32)
+    if n_tiles == 1:
+        for t in range(pid, tl.cdiv(R, BR), nprogs):
+            rows = t * BR + r_off
+            rmask = rows < R
+            m2 = rmask[:, None] & cmask[None, :]
+            r64 = rows[:, None].to(tl.int64)
+            x = tl.load(x_ptr + r64 * XS + cols[None, :], mask=m2, other=0.0).to(tl.float32)
+            g = tl.load(g_ptr + r64 * GS + cols[None, :], mask=m2, other=0.0).to(tl.float32)
+            ssq = tl.sum(x * x, axis=1) / C
+            rstd = tl.rsqrt(ssq + eps)
+            y = x * rstd[:, None] * w[None, :]
+            s = tl.sigmoid(g)
+            # unfoldable identity barrier: the backend reassociates fp expressions
+            # whose operands are produced in-register, regrouping the chain and
+            # shifting rounding by 1 ulp; a select on the runtime row mask cannot
+            # be folded through, so the product keeps the canonical grouping bit
+            # for bit
+            sb = tl.where(m2, s, 0.0)
+            tl.store(o_ptr + r64 * OS + cols[None, :], (sb * y).to(o_ptr.dtype.element_ty), mask=m2)
+    else:
+        for t in range(pid, tl.cdiv(R, BR), nprogs):
+            rows = t * BR + r_off
+            rmask = rows < R
+            r64 = rows[:, None].to(tl.int64)
+            ssq_acc = tl.zeros([BR], dtype=tl.float32)
+            for ct in range(n_tiles):
+                cols_t = ct * BC + cols
+                m2 = rmask[:, None] & (cols_t < C)
+                x = tl.load(x_ptr + r64 * XS + cols_t[None, :], mask=m2, other=0.0).to(tl.float32)
+                ssq_acc += tl.sum(x * x, axis=1)
+            rstd = tl.rsqrt(ssq_acc / C + eps)
+            for ct in range(n_tiles):
+                cols_t = ct * BC + cols
+                m2 = rmask[:, None] & (cols_t < C)
+                r64 = rows[:, None].to(tl.int64)
+                x = tl.load(x_ptr + r64 * XS + cols_t[None, :], mask=m2, other=0.0).to(tl.float32)
+                g = tl.load(g_ptr + r64 * GS + cols_t[None, :], mask=m2, other=0.0).to(tl.float32)
+                w_t = tl.load(w_ptr + cols_t, mask=cols_t < C, other=0.0).to(tl.float32)
+                y = x * rstd[:, None] * w_t[None, :]
+                s = tl.sigmoid(g)
+                sb = tl.where(m2, s, 0.0)
+                tl.store(o_ptr + r64 * OS + cols_t[None, :], (sb * y).to(o_ptr.dtype.element_ty), mask=m2)
+
+
+@triton.jit
+def _rms_norm_gated_bwd_kernel(
+    x_ptr,
+    g_ptr,
+    w_ptr,
+    dout_ptr,
+    dx_ptr,
+    dg_ptr,
+    dgamma_ptr,
+    R,
+    C: tl.constexpr,
+    XS,
+    GS,
+    DXS,
+    DGS,
+    eps,
+    BR: tl.constexpr,
+    BC: tl.constexpr,
+):
+    """Backward of the fully fused fp32-regime gated rms-norm, one kernel.
+
+    Recomputes the norm reduction (deterministic, same code path as forward)
+    and chains both backward parts: the gate backward mirrors the canonical
+    backward's association ``((dout*y)*s)*(1-s)``, and the norm backward applies
+    the x-form ``dx = (dy*w - x*rstd^2*mean(dy*w*x)) * rstd`` (``y`` carries
+    gamma, so reducing over ``dy*w*y`` would double-count gamma). Single-tile
+    widths take the production branch; wider axes loop over column tiles with a
+    sequential cross-tile reduction. ``dgamma`` accumulates fp32 per-program
+    partials through atomics; its accumulation order is nondeterministic at
+    fp32 ulp level.
+    """
+    pid = tl.program_id(0)
+    nprogs = tl.num_programs(0)
+    r_off = tl.arange(0, BR)
+    cols = tl.arange(0, BC)
+    cmask = cols < C
+    n_tiles = (C + BC - 1) // BC
+    w = tl.load(w_ptr + cols, mask=cmask, other=0.0).to(tl.float32)
+    dacc = tl.zeros([BC], dtype=tl.float32)
+    if n_tiles == 1:
+        for t in range(pid, tl.cdiv(R, BR), nprogs):
+            rows = t * BR + r_off
+            rmask = rows < R
+            m2 = rmask[:, None] & cmask[None, :]
+            r64 = rows[:, None].to(tl.int64)
+            x = tl.load(x_ptr + r64 * XS + cols[None, :], mask=m2, other=0.0).to(tl.float32)
+            g = tl.load(g_ptr + r64 * GS + cols[None, :], mask=m2, other=0.0).to(tl.float32)
+            dout = tl.load(dout_ptr + r64 * C + cols[None, :], mask=m2, other=0.0).to(tl.float32)
+            ssq = tl.sum(x * x, axis=1) / C
+            rstd = tl.rsqrt(ssq + eps)
+            t = x * rstd[:, None]
+            y = t * w[None, :]
+            s = tl.sigmoid(g)
+            # unfoldable identity barriers + 2-factor product splits: every
+            # multiply takes at least one select or a loaded operand, so the
+            # written grouping (the canonical backward's) survives reassociation
+            sb = tl.where(m2, s, 0.0)
+            rb = tl.where(rmask, rstd, 0.0)
+            dy = dout * sb
+            ds = dout * y
+            dg1 = tl.where(m2, ds * sb, 0.0)
+            ob = tl.where(m2, 1.0 - sb, 0.0)
+            dg = dg1 * ob
+            # norm backward, x-form (y carries gamma, so the reduction term must
+            # reduce over dy*w*x, not dy*w*y)
+            gyw = dy * w[None, :]
+            mx = gyw * x
+            m = tl.sum(mx, axis=1) / C
+            rrb = rb * rb
+            mr = rrb[:, None] * (m[:, None])
+            dx = (gyw - x * mr) * rb[:, None]
+            tl.store(dx_ptr + r64 * DXS + cols[None, :], dx.to(dx_ptr.dtype.element_ty), mask=m2)
+            tl.store(dg_ptr + r64 * DGS + cols[None, :], dg.to(dg_ptr.dtype.element_ty), mask=m2)
+            dacc += tl.sum(dy * t, axis=0)
+        tl.atomic_add(dgamma_ptr + cols, dacc, mask=cmask)
+    else:
+        for t in range(pid, tl.cdiv(R, BR), nprogs):
+            rows = t * BR + r_off
+            rmask = rows < R
+            r64 = rows[:, None].to(tl.int64)
+            ssq_acc = tl.zeros([BR], dtype=tl.float32)
+            for ct in range(n_tiles):
+                cols_t = ct * BC + cols
+                m2 = rmask[:, None] & (cols_t < C)
+                x = tl.load(x_ptr + r64 * XS + cols_t[None, :], mask=m2, other=0.0).to(tl.float32)
+                ssq_acc += tl.sum(x * x, axis=1)
+            rstd = tl.rsqrt(ssq_acc / C + eps)
+            rb = tl.where(rmask, rstd, 0.0)
+            m_acc = tl.zeros([BR], dtype=tl.float32)
+            for ct in range(n_tiles):
+                cols_t = ct * BC + cols
+                m2 = rmask[:, None] & (cols_t < C)
+                x = tl.load(x_ptr + r64 * XS + cols_t[None, :], mask=m2, other=0.0).to(tl.float32)
+                g = tl.load(g_ptr + r64 * GS + cols_t[None, :], mask=m2, other=0.0).to(tl.float32)
+                dout = tl.load(dout_ptr + r64 * C + cols_t[None, :], mask=m2, other=0.0).to(tl.float32)
+                w_t = tl.load(w_ptr + cols_t, mask=cols_t < C, other=0.0).to(tl.float32)
+                sb = tl.where(m2, tl.sigmoid(g), 0.0)
+                dy = dout * sb
+                gyw = dy * w_t[None, :]
+                m_acc += tl.sum(gyw * x, axis=1)
+            m = m_acc / C
+            rrb = rb * rb
+            mr = rrb[:, None] * (m[:, None])
+            for ct in range(n_tiles):
+                cols_t = ct * BC + cols
+                m2 = rmask[:, None] & (cols_t < C)
+                r64 = rows[:, None].to(tl.int64)
+                x = tl.load(x_ptr + r64 * XS + cols_t[None, :], mask=m2, other=0.0).to(tl.float32)
+                g = tl.load(g_ptr + r64 * GS + cols_t[None, :], mask=m2, other=0.0).to(tl.float32)
+                dout = tl.load(dout_ptr + r64 * C + cols_t[None, :], mask=m2, other=0.0).to(tl.float32)
+                w_t = tl.load(w_ptr + cols_t, mask=cols_t < C, other=0.0).to(tl.float32)
+                rstd_t = rstd[:, None]
+                y = x * rstd_t * w_t[None, :]
+                s = tl.sigmoid(g)
+                sb = tl.where(m2, s, 0.0)
+                dy = dout * sb
+                ds = dout * y
+                dg1 = tl.where(m2, ds * sb, 0.0)
+                ob = tl.where(m2, 1.0 - sb, 0.0)
+                dg = dg1 * ob
+                gyw = dy * w_t[None, :]
+                dx = (gyw - x * mr) * rb[:, None]
+                tl.store(dx_ptr + r64 * DXS + cols_t[None, :], dx.to(dx_ptr.dtype.element_ty), mask=m2)
+                tl.store(dg_ptr + r64 * DGS + cols_t[None, :], dg.to(dg_ptr.dtype.element_ty), mask=m2)
+                dacc_t = tl.sum(dy * (x * rstd_t), axis=0)
+                tl.atomic_add(dgamma_ptr + cols_t, dacc_t, mask=cols_t < C)
+
+
+def _rms_norm_gated_ok(x: torch.Tensor, g: torch.Tensor, weight: torch.Tensor) -> bool:
+    """Gate for the fully fused gated rms-norm: NPU, floating model dtypes, sane shapes.
+
+    Any norm-axis width is served (column tiles loop over the row; narrower
+    axes are masked inside the tile). Contiguity is normalized by
+    :func:`fused_rms_norm_gated`, not gated here, and the fp32 weight clause
+    guards the direct face contract only (the npu backend entry upcasts the
+    weight to fp32 before gating). Mixed x/g dtypes are not served (they
+    shift the fp32-store rounding): like the other rejections here, they
+    route to the canonical pure-torch face.
+
+    Args:
+        x (torch.Tensor): Input ``[..., C]`` (bf16, fp16 or fp32).
+        g (torch.Tensor): Gate, same shape and dtype as ``x``.
+        weight (torch.Tensor): Norm scale ``[C]`` (fp32, 1-D).
+
+    Returns:
+        bool: Whether :class:`_RmsNormGatedFn` can serve the triple.
     """
     if not (
         _NPU_AVAILABLE
-        and y.dtype == torch.bfloat16
-        and g.dtype == torch.bfloat16
-        and y.shape == g.shape
-        and y.is_contiguous()
-        and g.is_contiguous()
-        and y.dim() >= 1
-        and y.numel() > 0
+        and _DEVICE == "npu"
+        and x.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        and g.dtype == x.dtype
+        and weight.dtype == torch.float32
+        and weight.dim() == 1
+        and x.dim() >= 1
+        and x.numel() > 0
+        and x.shape == g.shape
     ):
         return False
-    return _sigmoid_mul_bc(y.shape[-1]) is not None
+    return x.shape[-1] == weight.shape[-1]
 
 
-class _SigmoidMulFn(torch.autograd.Function):
-    """Fused ``y * sigmoid(g)`` for the KDA ``o_norm`` gate.
+class _RmsNormGatedFn(torch.autograd.Function):
+    """Fully fused fp32-regime gated rms-norm ``sigmoid(g) * rmsnorm(x)``.
 
-    One triton kernel per direction replaces the eager 3-op forward (Cast +
-    Sigmoid + Mul) and 2-op backward (MulBackward + SigmoidBackward) -- the
-    per-call cost of the GLM-5.3 attention output gate. Rounding points mirror
-    the eager chain's materialized bf16 intermediates; the A/B harness in
-    tests/model/test_glm53_sigmoid_mul_fuse.py asserts bitwise equality on NPU.
+    One triton kernel per direction replaces the canonical pure-torch chain and
+    its backward: the fp32 norm reduction runs in-kernel on in-register bf16
+    upcasts with no fp32 intermediate round-trips. Bitwise-equal on NPU to
+    :func:`torch_rms_norm_gated`; ``dgamma`` accumulates through fp32 atomics.
     """
 
     @staticmethod
-    def forward(ctx, y: torch.Tensor, g: torch.Tensor) -> torch.Tensor:  # noqa: ANN001
-        c = y.shape[-1]
-        rows = y.numel() // c
-        out = torch.empty_like(y)
-        bc = _sigmoid_mul_bc(c)
-        _sigmoid_mul_fwd_kernel[(_GATED_ACT_MAX_PROGS,)](y, g, out, rows, c, c, c, c, BR=8, BC=bc, num_warps=8)
-        ctx.save_for_backward(y, g)
-        ctx.bc = bc
+    def forward(ctx, x: torch.Tensor, g: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:  # noqa: ANN001
+        c = x.shape[-1]
+        rows = x.numel() // c
+        out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
+        bc = _rms_norm_gated_bc(c)
+        _rms_norm_gated_fwd_kernel[(_GATED_ACT_MAX_PROGS,)](
+            x, g, weight, out, rows, c, c, c, c, eps, BR=_rms_norm_gated_br(bc), BC=bc, num_warps=8
+        )
+        ctx.save_for_backward(x, g, weight)
+        ctx.eps = eps
         return out
 
     @staticmethod
-    def backward(ctx, grad_out: torch.Tensor) -> tuple[torch.Tensor | None, torch.Tensor | None]:  # noqa: ANN001
-        y, g = ctx.saved_tensors
-        if not (ctx.needs_input_grad[0] or ctx.needs_input_grad[1]):
-            return None, None
-        c = y.shape[-1]
-        rows = y.numel() // c
-        grad_y = torch.empty_like(y)
-        grad_g = torch.empty_like(g)
-        _sigmoid_mul_bwd_kernel[(_GATED_ACT_MAX_PROGS,)](
-            y,
-            g,
-            grad_out.contiguous(),
-            grad_y,
-            grad_g,
-            rows,
-            c,
-            c,
-            c,
-            c,
-            c,
-            BR=8,
-            BC=ctx.bc,
-            num_warps=8,
-        )
+    def backward(  # noqa: ANN001
+        ctx, grad_out: torch.Tensor
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, None]:
+        x, g, weight = ctx.saved_tensors
+        c = x.shape[-1]
+        rows = x.numel() // c
+        dx = torch.empty_like(x)
+        dg = torch.empty_like(g)
+        dgamma = torch.zeros_like(weight)
+        if ctx.needs_input_grad[0] or ctx.needs_input_grad[1] or ctx.needs_input_grad[2]:
+            bc = _rms_norm_gated_bc(c)
+            _rms_norm_gated_bwd_kernel[(_GATED_ACT_MAX_PROGS,)](
+                x,
+                g,
+                weight,
+                grad_out.contiguous(),
+                dx,
+                dg,
+                dgamma,
+                rows,
+                c,
+                c,
+                c,
+                c,
+                c,
+                ctx.eps,
+                BR=_rms_norm_gated_br(bc),
+                BC=bc,
+                num_warps=8,
+            )
         return (
-            grad_y if ctx.needs_input_grad[0] else None,
-            grad_g if ctx.needs_input_grad[1] else None,
+            dx if ctx.needs_input_grad[0] else None,
+            dg if ctx.needs_input_grad[1] else None,
+            dgamma if ctx.needs_input_grad[2] else None,
+            None,
         )
 
 
-def fused_sigmoid_mul(y: torch.Tensor, g: torch.Tensor) -> torch.Tensor:
-    """NPU fused ``y * sigmoid(g)`` for the GLM-5.3 KDA ``o_norm`` gate.
+def fused_rms_norm_gated(x: torch.Tensor, g: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    """NPU fully fused fp32-regime ``sigmoid(g) * rmsnorm(x)`` for the KDA ``o_norm`` gate.
 
-    Bit-exact drop-in for ``y * torch.sigmoid(g)`` on NPU bf16: one triton
-    kernel per direction instead of the aclnn Cast+Sigmoid+Mul forward chain
-    (and MulBackward+SigmoidBackward backward chain). Anything failing the gate
-    (:func:`_sigmoid_mul_ok`) falls back to the eager chain unchanged.
+    Bitwise-equal on NPU to :func:`xtuner.v1.ops.kda.npu_backend.torch_rms_norm_gated`
+    for pow2 norm-axis widths up to 512 lanes; near-bitwise for every other
+    width (the multi-tile reduction is deterministic, but its order is not
+    matched to torch's), with no fp32 intermediate round-trips (one triton
+    kernel per direction). Non-contiguous inputs are normalized by copy.
+    Structurally broken inputs (shape/dtype mismatches) raise -- the caller
+    (:func:`xtuner.v1.ops.kda.npu_backend.rms_norm_gated`) routes them to the
+    canonical pure-torch face instead.
 
     Args:
-        y (torch.Tensor): Normed input ``[..., C]`` (bf16).
-        g (torch.Tensor): Gate, same shape as ``y`` (bf16).
+        x (torch.Tensor): Input ``[..., C]`` (bf16, fp16 or fp32).
+        g (torch.Tensor): Gate, same shape as ``x`` (bf16, fp16 or fp32).
+        weight (torch.Tensor): Norm scale ``[C]`` (fp32).
+        eps (float): Variance epsilon.
 
     Returns:
-        torch.Tensor: ``y * sigmoid(g)`` (bf16), same shape.
+        torch.Tensor: Gated normed output in ``x``'s dtype, same shape.
     """
-    if _sigmoid_mul_ok(y, g):
-        return _SigmoidMulFn.apply(y, g)
-    return y * torch.sigmoid(g)
+    if not _rms_norm_gated_ok(x, g, weight):
+        raise ValueError("fused_rms_norm_gated: unsupported input; route via rms_norm_gated")
+    if not x.is_contiguous():
+        x = x.contiguous()
+    if not g.is_contiguous():
+        g = g.contiguous()
+    if not weight.is_contiguous():
+        weight = weight.contiguous()
+    return _RmsNormGatedFn.apply(x, g, weight, eps)
 
 
 def _fused_layout_ok(fused_x: torch.Tensor, split_dim: int) -> bool:
