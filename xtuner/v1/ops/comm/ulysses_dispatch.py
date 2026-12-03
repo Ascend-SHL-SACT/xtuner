@@ -8,7 +8,8 @@ movements through ``ulysses_scatter_heads_blocking`` when it is on; every
 other call stays on the synchronous functional-collectives path. The KDA
 sequence-parallel lever ``XTUNER_KDA_SP_A2A_DEFER``
 (``xtuner.v1.module.attention.kda_lever``) issues the collectives with
-``issue_ulysses_dim1`` and fences each at its consumer with
+``issue_ulysses_dim1``/``issue_ulysses_dim1_seq_send`` and fences each at its
+consumer with
 ``finish_ulysses_*``; those primitives bypass ``ulysses_all_to_all``, so the
 shared enqueue point ``_a2a_issue`` honors the same gate -- with it off every
 collective is issued inline on the calling stream and synchronously, making
@@ -40,6 +41,15 @@ consumption):
   NOT wait -- waiting at the issue point would re-serialize the compute
   stream. The output glue (permute/reshape) cannot run yet either, so the
   caller applies ``finish_ulysses_*`` (fence + glue) at the consumption point.
+- ``issue_ulysses_dim1_seq_send`` / ``finish_ulysses_dim1_seq_send``: the
+  same head-scatter movement with the input taken sequence-major, so the
+  received buffer is already sequence-major and the finish glue is a
+  ``view`` instead of a permutation copy. Values are unchanged; the GEMM
+  backward downstream sees a contiguous gradient where the head-major path
+  handed it a transposed view. Only the KDA deferred primitives'
+  consumption points pass through here (``kda_lever`` owns the call sites);
+  with ``XTUNER_KDA_SP_A2A_DEFER=0`` the blocking schedule does not run
+  these primitives.
 - The backward of the autograd wrapper runs the reverse a2a inline: the a2a
   is a pure permutation, so the data gradient is the same all-to-all applied
   to the output grad followed by the inverse reshape, and the consuming
@@ -343,31 +353,100 @@ def finish_ulysses_dim1(recv: torch.Tensor, work: _WorkOpt, out_shape: torch.Siz
     return out.reshape(out_shape)
 
 
-def finish_ulysses_dim1_seq_major(recv: torch.Tensor, work: _WorkOpt) -> torch.Tensor:
-    """Consume a ``issue_ulysses_dim1`` result directly in sequence-major
-    layout with a single copy.
+class _AsyncUlyssesDim1SeqSend(torch.autograd.Function):
+    """Head-scatter Ulysses a2a taking the input directly in sequence-major
+    layout (``[1, S/sp, A]``, contiguous), producing a sequence-major output
+    (``[1, S, A/sp]``) as a pure view of the received buffer.
 
-    Equivalent to ``finish_ulysses_dim1(recv, work, out_shape).transpose(1,
-    2).contiguous()`` for the 3-D case, but as one permutation copy instead
-    of two: ``recv[w, a, l]`` holds head-shard element ``a`` of global token
-    ``s = w * (L/sp) + l``, so ``permute(0, 2, 1)`` flattens ``(w, l)`` into
-    ``s`` directly and the head-major intermediate never materialises. The
-    backward saves the matching second glue copy (the single autograd
-    permutation lands the gradient straight in the ``[world, A/sp, L/sp]``
-    layout the reverse a2a consumes).
+    Equivalent value movement to ``_AsyncUlyssesDim1`` fed the transposed
+    view plus a seq-major permute finish -- output element ``(s, a)``
+    is head-shard element ``a`` of global token ``s`` either way -- but with
+    one fewer full-tensor copy on the forward: the send buffer is built
+    token-major within each chunk (``send[w, l, a]`` = local token ``l``,
+    slice-``w`` element ``a``), so the received buffer's ``(w, l)`` pair
+    already flattens into the global token index and the finish glue is a
+    ``view`` instead of a permutation copy. The backward keeps its single
+    regroup copy, but it now runs after the reverse all-to-all and lands
+    directly in the input layout, so the linear backward receives a
+    contiguous gradient.
+
+    Forward returns the raw received buffer (``[world, S/sp, A/sp]``) plus
+    the work handle; the caller fences via ``finish_ulysses_dim1_seq_send``
+    at the consumption point, exactly like the head-major issue.
+    """
+
+    @staticmethod
+    def forward(  # noqa: ANN001
+        ctx,
+        input: torch.Tensor,
+        group: dist.ProcessGroup,
+    ) -> tuple[torch.Tensor, _WorkOpt]:
+        world = dist.get_world_size(group)
+        ctx.group = group
+        if world == 1:
+            return input, None
+        if not input.is_contiguous():
+            input = input.contiguous()
+        send = input.view(input.shape[1], world, input.shape[2] // world).permute(1, 0, 2).contiguous()
+        return _a2a_issue(send, group)
+
+    @staticmethod
+    def backward(  # noqa: ANN001
+        ctx, grad_recv: torch.Tensor, _grad_work: None
+    ) -> tuple[torch.Tensor | None, None]:
+        world = dist.get_world_size(ctx.group)
+        if world == 1:
+            return grad_recv, None
+        grad_recv = grad_recv.contiguous()
+        grad_w, work = _a2a_issue(grad_recv, ctx.group)
+        _wait_a2a(work)
+        d_x = grad_w.permute(1, 0, 2).contiguous().view(1, grad_w.shape[1], grad_w.shape[0] * grad_w.shape[2])
+        return d_x, None
+
+
+def issue_ulysses_dim1_seq_send(
+    x: torch.Tensor, group: dist.ProcessGroup
+) -> tuple[torch.Tensor, _WorkOpt, torch.Size]:
+    """Issue the head-scatter Ulysses a2a from a sequence-major input.
 
     Args:
-        recv (torch.Tensor): Raw received buffer from ``issue_ulysses_dim1``
-            (``[world, A/sp, L/sp]``).
+        x (torch.Tensor): Batch-1 ``[1, S/sp, A]`` contiguous input (the
+            projection output as produced; no transpose glue).
+        group (dist.ProcessGroup): Sequence-parallel process group.
+
+    Returns:
+        tuple[torch.Tensor, dist.Work | None, torch.Size]: The raw received
+            buffer ``[world, S/sp, A/sp]`` (unreadable until fenced), the work
+            handle, and the ``[1, S, A/sp]`` output shape for
+            ``finish_ulysses_dim1_seq_send``.
+    """
+    world = dist.get_world_size(group)
+    out_shape = torch.Size((1, x.shape[1] * world, x.shape[2] // world))
+    if world == 1:
+        # Honour the "returned as is" contract: Function.apply materializes a
+        # fresh alias even for the world==1 passthrough.
+        return x, None, out_shape
+    recv, work = _AsyncUlyssesDim1SeqSend.apply(x, group)
+    return recv, work, out_shape
+
+
+def finish_ulysses_dim1_seq_send(recv: torch.Tensor, work: _WorkOpt) -> torch.Tensor:
+    """Consume an ``issue_ulysses_dim1_seq_send`` result: fence, then view.
+
+    The received buffer is already sequence-major within and across its
+    per-rank chunks (global token ``s = w * (S/sp) + l`` for chunk ``w``), so
+    no permutation copy is needed.
+
+    Args:
+        recv (torch.Tensor): Raw received buffer from the issue call.
         work (dist.Work | None): Work handle returned by the issue call.
 
     Returns:
-        torch.Tensor: The ``[1, S, A/sp]`` movement output (with ``S = world
-            * L/sp``), contiguous, safe to read on the current stream.
+        torch.Tensor: The ``[1, S, A/sp]`` movement output, contiguous,
+            safe to read on the current stream.
     """
     _wait_a2a(work)
-    out = recv.permute(0, 2, 1).contiguous()
-    return out.reshape(1, recv.shape[0] * recv.shape[2], recv.shape[1])
+    return recv.view(1, recv.shape[0] * recv.shape[1], recv.shape[2])
 
 
 def issue_ulysses_dim2(x: torch.Tensor, group: dist.ProcessGroup) -> tuple[torch.Tensor, _WorkOpt, torch.Size]:
@@ -456,9 +535,10 @@ __all__ = [
     "a2a_async_enabled",
     "A2A_ASYNC",
     "issue_ulysses_dim1",
+    "issue_ulysses_dim1_seq_send",
     "issue_ulysses_dim2",
     "finish_ulysses_dim1",
-    "finish_ulysses_dim1_seq_major",
+    "finish_ulysses_dim1_seq_send",
     "finish_ulysses_dim2",
     "ulysses_scatter_heads_blocking",
     "ulysses_scatter_seq_blocking",

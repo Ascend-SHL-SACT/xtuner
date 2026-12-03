@@ -4,17 +4,15 @@
 被测对象：``xtuner/v1/module/attention/kda.py`` 的 ``KimiDeltaAttention.forward_for_sp``
 （Ulysses SP，wave6 契约）。该函数按模块常量 ``_KDA_SP_A2A_DEFER`` 在两种调度间选择，两种调度
 发出**同样**的 6 次前向 Ulysses a2a（q/k/v/g/beta/out，各自独立 ``issue_ulysses_dim1``），
-collective 数值与胶水一致，只有等待点不同，因此输出/梯度应逐位一致：
+collective 数值一致（前向值移动均为纯置换），只有等待点与 backward 归约序不同，因此 forward
+输出逐位一致；叶子梯度允许 fp32 累加序噪声（见下方等价验收标准）：
 
-- DEFER=1（默认，wave6 defer 调度）：q/k/v/g/beta 五发依序尽早在各自投影后 issue（g 为
-  ``f_b_proj(f_a_proj)`` 的 transpose；beta 为 ``b_proj.float().transpose``——**sigmoid 不前移**，
+- DEFER=1（默认，wave6 defer 调度）：q/k/v/g/beta 五发依序尽早在各自投影后 issue——seq-send
+  单路径直发序列主输入（q/k/v 为投影输出本身、g 为 ``f_b_proj(f_a_proj)`` 的
+  ``view(batch, seq, projection_size)``、beta 为 ``b_proj.float()``——**sigmoid 不前移**，
   a2a 输入是 sigmoid 前的 fp32 raw 值）；随后 q/k/v 依次经 ``_finish_short_conv``
-  （``finish_ulysses_dim1`` 围栏 + ``transpose(1,2).contiguous`` + weight/bias 按 sp_rank chunk +
-  conv——此为 ``DIRECT_CONV=0`` legacy 形态，默认 ``DIRECT_CONV=1`` 走
-  ``finish_ulysses_dim1_seq_major`` 单拷贝），g/beta 在消费点围栏（无条件的单拷贝
-  ``finish_ulysses_dim1_seq_major``，
-  beta 再 ``sigmoid()``；head-major finish + ``transpose(1,2).sigmoid()`` 的 legacy 分支已随
-  ``XTUNER_KDA_SP_A2A_DIRECT_GATE`` env 一并删除）；
+  （view finish + weight/bias 按 sp_rank chunk + conv），g/beta 在消费点围栏
+  （view finish，beta 再 ``sigmoid()``）；
   gate → core 之后 issue out
   一发，``_gate_output`` 之后在 o_norm 消费点围栏。
 - DEFER=0：blocking 调度——``_sp_short_conv`` 的 ``_all_to_all_conv_pre_{q,k,v}`` / ``_all_to_all_g``
@@ -24,14 +22,20 @@ collective 数值与胶水一致，只有等待点不同，因此输出/梯度�
 collective parity：两种调度均为前向 6 次 a2a、含反向 12 次（反向经
 ``ulysses_dispatch._AsyncUlyssesDim1.backward`` 的反向 a2a，q/k/v/g/beta/out 各一次）。
 
-测试环境：纯 CPU / gloo（FileStore 初始化，无 NPU、无 GPU 标记）。``ulysses_dispatch._a2a_issue``
+测试环境：默认 CPU / gloo（FileStore 初始化，无 NPU、无 GPU 标记；要求环境**未安装 torch_npu**
+——装了 torch_npu 时 o_norm 会派发 ``npu::npu_rms_norm``，CPU 张量不被该 op 支持，用例只能在
+真实 CPU 机器上跑）；``XTUNER_TEST_DEVICE=npu`` 时整体落 NPU（mesh/张量 npu、后端 hccl、
+spawn worker 按 rank 绑卡），供 NPU-CI 验证 seq-send 单路径断言在真内核下成立。``ulysses_dispatch._a2a_issue``
 在 worker 内替换为同步 ``dist.all_to_all_single`` stub（返回恒已完成的 dummy work，并捕获 send
 缓冲），使 issue/fence 的**调用顺序**与 **send 布局**可见且无悬挂风险（monkeypatch 模块 globals
 即同时覆盖前向 issue 与反向反向 a2a）；设备侧内核（``causal_conv1d`` / ``chunk_kda`` /
 ``fused_recurrent_kda`` / ``fused_kda_gate`` / ``_gate_param``）在 ``kda`` 模块层替换为确定性的
-可微 CPU stand-in（因果深度卷积、线性门、``q+k+v+g*beta`` 核），o_norm/o_proj 走真实 CPU eager
-路径（npu_backend 的 rms_norm_gated 对 CPU 张量有严格 fp32 eager 回退）。等价验收标准为
-``torch.equal``：同一调度内核序列 + 纯置换 a2a，单线程 fp32 下确定。
+可微 CPU stand-in（因果深度卷积、线性门、``q+k+v+g*beta`` 核），o_norm/o_proj 走真实 eager
+路径。等价验收标准：
+forward 输出与 mock 内核输入输出用 ``torch.equal``（同一调度内核序列 + 纯置换 a2a，单线程 fp32
+下确定）；叶子梯度用 fp32 累加序容差——deferred 路径反向 a2a 后重排为连续 [S, A] 再进 backward
+GEMM，与 blocking head-major 转置视图的 token 归约序不同，梯度可差 fp32 舍入尺度（实测相对差
+~1e-7）。
 
 偏差说明（有意为之）：
 - 阻塞基线的集合通信走 ``ulysses_dispatch.ulysses_all_to_all``；门控关时它是 functional
@@ -45,8 +49,8 @@ collective parity：两种调度均为前向 6 次 a2a、含反向 12 次（反�
 
 TestKdaSpDeferScheduleEquivalence（2-rank gloo spawn）
     test_defer_and_blocking_bitwise_equal: DEFER=1 与 DEFER=0（ASYNC=1 与 functional 两条参考
-        路径）的 projected_output/raw_output、对 hidden_states 与全部参数的梯度、mock conv/core
-        内核的输入与输出全部 ``torch.equal``。
+        路径）的 projected_output/raw_output、mock conv/core 内核的输入与输出全部 ``torch.equal``；
+        对 hidden_states 与全部参数的梯度在 fp32 累加序噪声界内逐元素一致（仅归约序不同）。
 TestKdaSpDeferFenceOrdering（2-rank gloo spawn）
     test_deferred_fences_at_consumption: DEFER=1 完整事件序列 == 五连发（q/k/v/g/beta）→
         (fence, conv)×3（``_finish_short_conv``）→ fence(g) → fence(beta) → gate → core →
@@ -60,7 +64,7 @@ TestKdaSpCollectiveParity（2-rank gloo spawn）
         （前向 6 + 反向 6）。
 TestKdaSpDeferSendLayout（2-rank gloo spawn）
     test_six_independent_sends_match_projections: stub 捕获的 6 发 send 分别等于 q/k/v 投影
-        transpose、g 投影 transpose、b_proj fp32 transpose、core 输出的 world 分片（无 qkv 合并）。
+        投影输出本身（序列主连续）、g 的 view、b_proj fp32 原样、core 输出的 world 分片（无 qkv 合并）。
     test_beta_a2a_input_is_pre_sigmoid_fp32: beta 一发的 a2a 输入是 sigmoid **前**的 fp32
         transpose（不落在 (0, 1)），而 kernel 消费的 beta 已在 a2a 之后 sigmoid。
 TestKdaSpFinishShortConv（2-rank gloo spawn）
@@ -97,6 +101,12 @@ from xtuner.v1.ops.comm import all_to_all as all_to_all_module
 from xtuner.v1.ops.comm import ulysses_dispatch
 
 
+# XTUNER_TEST_DEVICE=npu 时整份测试落在 NPU（mesh/张量/后端 hccl），默认 cpu（fla 路径）。
+# npu 模式用于 NPU-CI：验证 seq-send 单路径的 wire 格式断言在真内核下成立。
+_TEST_DEVICE = os.environ.get("XTUNER_TEST_DEVICE", "cpu")
+_ON_NPU = _TEST_DEVICE == "npu"
+
+
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _ENV_PROBE_CODE = "import xtuner.v1.module.attention.kda_lever as m; print(m.SP_A2A_DEFER)"
 
@@ -111,8 +121,9 @@ _PROJ = _HEADS * _HEAD_DIM
 
 # import 期捕获真实原语（recorder 委托目标）。
 _REAL_ISSUE_DIM1 = kda_lever.issue_ulysses_dim1
+_REAL_ISSUE_SEQ_SEND = kda_lever.issue_ulysses_dim1_seq_send
 _REAL_FINISH_DIM1 = kda_lever.finish_ulysses_dim1
-_REAL_FINISH_SEQ_MAJOR = kda_lever.finish_ulysses_dim1_seq_major
+_REAL_FINISH_SEQ_SEND = kda_lever.finish_ulysses_dim1_seq_send
 _REAL_WAIT_A2A = ulysses_dispatch._wait_a2a
 _REAL_C10D_A2A = dist.all_to_all_single
 _REAL_FUNCTIONAL_A2A = all_to_all_module._all_to_all_single_autograd
@@ -369,14 +380,16 @@ def _sp_fixtures(
     rank: int, world: int
 ) -> tuple[kda_module.KimiDeltaAttention, DeviceMesh, SequenceContext, torch.Tensor]:
     """每个 rank 一份的同构 KDA 层、SP mesh、SequenceContext（from_input_ids + split）与本地切片。"""
-    mesh = init_device_mesh("cpu", (world,))
+    mesh = init_device_mesh(_TEST_DEVICE, (world,))
     module = _build_kda_layer()
+    if _ON_NPU:
+        module = module.to(_TEST_DEVICE)
     s_glob = _S_LOC * world
     torch.manual_seed(11)
-    hidden_global = torch.randn(1, s_glob, _HIDDEN, dtype=torch.float32)
+    hidden_global = torch.randn(1, s_glob, _HIDDEN, dtype=torch.float32, device=_TEST_DEVICE)
     hidden_local = hidden_global[:, rank * _S_LOC : (rank + 1) * _S_LOC, :].contiguous()
-    ids_global = torch.randint(0, 100, (1, s_glob))
-    seq_ctx = SequenceContext.from_input_ids((ids_global,), sp_mesh=mesh, device="cpu").split(mesh)
+    ids_global = torch.randint(0, 100, (1, s_glob), device=_TEST_DEVICE)
+    seq_ctx = SequenceContext.from_input_ids((ids_global,), sp_mesh=mesh, device=_TEST_DEVICE).split(mesh)
     assert seq_ctx.input_ids.shape[1] == _S_LOC, seq_ctx.input_ids.shape
     assert seq_ctx.sp_rank == rank
     assert seq_ctx.cu_seq_lens_q.tolist() == [0, s_glob]
@@ -397,7 +410,7 @@ def _forward_grad(
 
 
 class _RunSnapshot(TypedDict):
-    """单次调度运行的输出/梯度与 mock 内核输入输出快照（逐位对比的最小单元）。"""
+    """单次调度运行的输出/梯度与 mock 内核输入输出快照（等价对比的最小单元）。"""
 
     projected: torch.Tensor
     raw: torch.Tensor
@@ -421,29 +434,20 @@ def _run_schedule(
 ) -> _RunSnapshot:
     """以给定调度跑一次前向+梯度并快照（``async_on`` 钉 ``ulysses_dispatch.A2A_ASYNC``）。"""
     kda_lever.SP_A2A_DEFER = defer
-    # 逐位对照须覆盖 seq-major finish 路径：钉住 DIRECT_CONV，防止带 =0
-    # 环境变量的机器把 DEFER=1 侧静默退回 legacy（fence 计数断言查不出值差异）。
-    # Save/restore keeps the pin self-contained (spawned workers exit right after this
-    # runs today; a future in-process caller would otherwise leak it into later tests).
-    _pinned_direct_conv = kda_lever.SP_A2A_DIRECT_CONV
-    kda_lever.SP_A2A_DIRECT_CONV = True
-    try:
-        ulysses_dispatch.A2A_ASYNC = async_on
-        _reset_records()
-        out, grads = _forward_grad(module, hidden_local, seq_ctx, go)
-        return {
-            "projected": out["projected_output"],
-            "raw": out["raw_output"],
-            "grads": grads,
-            "conv_in": list(_CONV_INPUTS),
-            "conv_out": list(_CONV_OUTPUTS),
-            "conv_w": list(_CONV_WEIGHTS),
-            "conv_b": list(_CONV_BIASES),
-            "core_in": list(_CORE_INPUTS),
-            "core_out": list(_CORE_OUTPUTS),
-        }
-    finally:
-        kda_lever.SP_A2A_DIRECT_CONV = _pinned_direct_conv
+    ulysses_dispatch.A2A_ASYNC = async_on
+    _reset_records()
+    out, grads = _forward_grad(module, hidden_local, seq_ctx, go)
+    return {
+        "projected": out["projected_output"],
+        "raw": out["raw_output"],
+        "grads": grads,
+        "conv_in": list(_CONV_INPUTS),
+        "conv_out": list(_CONV_OUTPUTS),
+        "conv_w": list(_CONV_WEIGHTS),
+        "conv_b": list(_CONV_BIASES),
+        "core_in": list(_CORE_INPUTS),
+        "core_out": list(_CORE_OUTPUTS),
+    }
 
 
 def _equal_maybe_none(a: torch.Tensor | None, b: torch.Tensor | None) -> bool:
@@ -453,12 +457,21 @@ def _equal_maybe_none(a: torch.Tensor | None, b: torch.Tensor | None) -> bool:
 
 
 def _assert_bitwise_same(a: _RunSnapshot, b: _RunSnapshot, tag: str) -> None:
-    """两调度快照（输出/全部叶子梯度/mock 内核输入输出）逐位一致。"""
+    """两调度快照 forward 输出与 mock 内核输入输出逐位一致；叶子梯度按 fp32 累加序噪声界断言。"""
     assert torch.equal(a["projected"], b["projected"]), f"{tag}: projected_output 不逐位一致"
     assert torch.equal(a["raw"], b["raw"]), f"{tag}: raw_output 不逐位一致"
     assert len(a["grads"]) == len(b["grads"]), f"{tag}: 叶子数不一致"
     for i, (ga, gb) in enumerate(zip(a["grads"], b["grads"])):
-        assert torch.equal(ga, gb), f"{tag}: 叶子梯度 #{i} 不逐位一致"
+        if torch.equal(ga, gb):
+            continue
+        # deferred 反向 a2a 后重排为连续 [S, A] 进 backward GEMM，token 归约序与 head-major
+        # 转置视图不同 -> 叶子梯度差 fp32 舍入尺度（实测相对差 ~2e-7）。界取 5e-6 相对 + 极小
+        # 绝对项，留约 30 倍余量仍能拦住真正的接线错误。
+        diff = (ga.float() - gb.float()).abs().max()
+        scale = ga.float().abs().max().clamp_min(1e-30)
+        assert diff <= 5e-6 * scale + 1e-9, (
+            f"{tag}: 叶子梯度 #{i} 超出累加序噪声界 max_diff={diff.item():.3e} scale={scale.item():.3e}"
+        )
     for i, (xa, xb) in enumerate(zip(a["conv_in"], b["conv_in"])):
         assert torch.equal(xa, xb), f"{tag}: conv 输入 #{i} 不逐位一致"
     for i, (xa, xb) in enumerate(zip(a["conv_w"], b["conv_w"])):
@@ -478,7 +491,13 @@ def _assert_bitwise_same(a: _RunSnapshot, b: _RunSnapshot, tag: str) -> None:
 
 
 def _worker(rank: int, world: int, store_path: str, case: str) -> None:
-    dist.init_process_group("gloo", store=dist.FileStore(store_path, world), rank=rank, world_size=world)
+    if _ON_NPU:
+        import torch_npu  # noqa: F401
+
+        torch.npu.set_device(rank)
+        dist.init_process_group("hccl", store=dist.FileStore(store_path, world), rank=rank, world_size=world)
+    else:
+        dist.init_process_group("gloo", store=dist.FileStore(store_path, world), rank=rank, world_size=world)
     _install_worker_stubs()
     try:
         _CASES[case](rank, world)
@@ -498,10 +517,11 @@ def _run_spawned(case: str, tmp_path: Path) -> None:
 
 
 def _case_equivalence(rank: int, world: int) -> None:
-    """DEFER=1 vs DEFER=0：输出、全部叶子梯度、mock 内核输入/输出逐位一致（两条 blocking 参考路径）。"""
+    """DEFER=1 vs DEFER=0：输出与 mock 内核输入/输出逐位一致，叶子梯度在 fp32 累加序噪声界内
+    一致（两条 blocking 参考路径）。"""
     module, _, seq_ctx, hidden_local = _sp_fixtures(rank, world)
     torch.manual_seed(13)
-    go = torch.randn(1, _S_LOC, _HIDDEN, dtype=torch.float32)
+    go = torch.randn(1, _S_LOC, _HIDDEN, dtype=torch.float32, device=_TEST_DEVICE)
 
     defer_run = _run_schedule(module, hidden_local, seq_ctx, go, defer=True, async_on=False)
     blocking_async_run = _run_schedule(module, hidden_local, seq_ctx, go, defer=False, async_on=True)
@@ -575,7 +595,7 @@ def _case_parity_fwd_bwd(rank: int, world: int) -> None:
     """前向+反向的 a2a 总数：defer 与 blocking（ASYNC=1）均 12 次（前向 6 + 反向 6）。"""
     module, _, seq_ctx, hidden_local = _sp_fixtures(rank, world)
     torch.manual_seed(13)
-    go = torch.randn(1, _S_LOC, _HIDDEN, dtype=torch.float32)
+    go = torch.randn(1, _S_LOC, _HIDDEN, dtype=torch.float32, device=_TEST_DEVICE)
 
     kda_lever.SP_A2A_DEFER = True
     ulysses_dispatch.A2A_ASYNC = False
@@ -599,31 +619,37 @@ def _case_send_layout(rank: int, world: int) -> None:
     _reset_records()
     module.forward_for_sp(hidden_local, seq_ctx)
 
-    # 仅前向：q/k/v/g/beta/out 共 6 发（stub 收到的 send 已被 _AsyncUlyssesDim1 reshape 成
-    # (world, dim/world, ...)）。
+    # 仅前向：q/k/v/g/beta/out 共 6 发。seq-send 路径的 send 缓冲是 token-major 分块
+    # （send[w, l, a] = x[l, w*(A/sp)+a]，形状 [world, S/sp, A/sp]）；out 仍走 head-major
+    # issue（send 已被 _AsyncUlyssesDim1 reshape 成 (world, ...)）。
     assert len(_A2A_SENDS) == 6, len(_A2A_SENDS)
     with torch.no_grad():
-        exp_q = module.q_proj(hidden_local).transpose(1, 2).reshape(world, _PROJ // world, _S_LOC)
-        exp_k = module.k_proj(hidden_local).transpose(1, 2).reshape(world, _PROJ // world, _S_LOC)
-        exp_v = module.v_proj(hidden_local).transpose(1, 2).reshape(world, _PROJ // world, _S_LOC)
-        exp_g = module.f_b_proj(module.f_a_proj(hidden_local)).transpose(1, 2).reshape(world, _PROJ // world, _S_LOC)
-        exp_beta = module.b_proj(hidden_local).float().transpose(1, 2).reshape(world, _HEADS // world, _S_LOC)
+        q_out = module.q_proj(hidden_local)
+        k_out = module.k_proj(hidden_local)
+        v_out = module.v_proj(hidden_local)
+        g_out = module.f_b_proj(module.f_a_proj(hidden_local))
+        beta_out = module.b_proj(hidden_local).float()
+    exp_q = q_out.reshape(_S_LOC, world, _PROJ // world).permute(1, 0, 2)
+    exp_k = k_out.reshape(_S_LOC, world, _PROJ // world).permute(1, 0, 2)
+    exp_v = v_out.reshape(_S_LOC, world, _PROJ // world).permute(1, 0, 2)
+    exp_g = g_out.reshape(_S_LOC, world, _PROJ // world).permute(1, 0, 2)
+    exp_beta = beta_out.reshape(_S_LOC, world, _HEADS // world).permute(1, 0, 2)
     exp_out = _CORE_OUTPUTS[-1].reshape(world, _S_LOC, _HEADS // world, _HEAD_DIM)
 
-    assert _A2A_SENDS[0].shape == (world, _PROJ // world, _S_LOC), _A2A_SENDS[0].shape
-    assert _A2A_SENDS[3].shape == (world, _PROJ // world, _S_LOC), _A2A_SENDS[3].shape
-    assert _A2A_SENDS[4].shape == (world, _HEADS // world, _S_LOC), _A2A_SENDS[4].shape
+    assert _A2A_SENDS[0].shape == (world, _S_LOC, _PROJ // world), _A2A_SENDS[0].shape
+    assert _A2A_SENDS[3].shape == (world, _S_LOC, _PROJ // world), _A2A_SENDS[3].shape
+    assert _A2A_SENDS[4].shape == (world, _S_LOC, _HEADS // world), _A2A_SENDS[4].shape
     assert _A2A_SENDS[5].shape == (world, _S_LOC, _HEADS // world, _HEAD_DIM), _A2A_SENDS[5].shape
-    assert torch.equal(_A2A_SENDS[0], exp_q), "q send 不等于 q 投影 transpose 的 world 分片"
-    assert torch.equal(_A2A_SENDS[1], exp_k), "k send 不等于 k 投影 transpose 的 world 分片"
-    assert torch.equal(_A2A_SENDS[2], exp_v), "v send 不等于 v 投影 transpose 的 world 分片"
-    assert torch.equal(_A2A_SENDS[3], exp_g), "g send 不等于 g 投影 transpose 的 world 分片"
-    assert torch.equal(_A2A_SENDS[4], exp_beta), "beta send 不等于 b_proj fp32 transpose 的 world 分片"
+    assert torch.equal(_A2A_SENDS[0], exp_q), "q send 不等于 q 投影输出的 token-major world 分块"
+    assert torch.equal(_A2A_SENDS[1], exp_k), "k send 不等于 k 投影输出的 token-major world 分块"
+    assert torch.equal(_A2A_SENDS[2], exp_v), "v send 不等于 v 投影输出的 token-major world 分块"
+    assert torch.equal(_A2A_SENDS[3], exp_g), "g send 不等于 g 投影输出的 token-major world 分块"
+    assert torch.equal(_A2A_SENDS[4], exp_beta), "beta send 不等于 b_proj fp32 输出的 token-major world 分块"
     assert torch.equal(_A2A_SENDS[5], exp_out), "out send 不等于 core 输出的 world 分块"
 
 
 def _case_beta_pre_sigmoid(rank: int, world: int) -> None:
-    """DEFER=1 的 beta 发：a2a 输入是 sigmoid **前**的 fp32 transpose（非 (0,1) 有界），sigmoid 在围栏后。"""
+    """DEFER=1 的 beta 发：a2a 输入是 sigmoid **前**的 fp32 序列主投影输出（非 (0,1) 有界），sigmoid 在围栏后。"""
     module, _, seq_ctx, hidden_local = _sp_fixtures(rank, world)
     with torch.no_grad():
         module.b_proj.weight.mul_(50.0)  # 放大 raw 值，使"未过 sigmoid"可由越界值直接证得
@@ -635,17 +661,17 @@ def _case_beta_pre_sigmoid(rank: int, world: int) -> None:
 
     assert len(_A2A_SENDS) == 6, len(_A2A_SENDS)
     beta_send = _A2A_SENDS[4]
-    assert beta_send.shape == (world, _HEADS // world, _S_LOC), beta_send.shape
+    assert beta_send.shape == (world, _S_LOC, _HEADS // world), beta_send.shape
     assert beta_send.dtype == torch.float32, beta_send.dtype
     with torch.no_grad():
         beta_raw = module.b_proj(hidden_local).float()
-    exp_beta = beta_raw.transpose(1, 2).reshape(world, _HEADS // world, _S_LOC)
+    exp_beta = beta_raw.reshape(_S_LOC, world, _HEADS // world).permute(1, 0, 2)
     assert torch.equal(beta_send, exp_beta), "beta send 不等于 sigmoid 前的 b_proj fp32 输出分块"
     # 反转 wave7 断言：a2a 输入未过 sigmoid，因此不被压进 (0, 1)。
     assert bool((beta_send.abs() > 1.0).any()), "beta send 疑似已过 sigmoid（幅值被压进 (0, 1)）"
     # 而 kernel 消费的 beta 是 a2a 结果在围栏后做的 sigmoid（逐位：finish 布局 + sigmoid）。
     beta_recv = _A2A_RECVS[4]
-    finished = beta_recv.permute(1, 0, 2).reshape(1, _HEADS // world, _S_LOC * world).transpose(1, 2)
+    finished = beta_recv.view(1, beta_recv.shape[0] * beta_recv.shape[1], beta_recv.shape[2])
     core_beta = _CORE_INPUTS[-1][4]
     assert core_beta.shape == (1, _S_LOC * world, _HEADS // world), core_beta.shape
     assert torch.equal(core_beta, finished.sigmoid()), "kernel 消费的 beta 不是 a2a 结果的 sigmoid"
@@ -723,11 +749,15 @@ def _recording_finish(recv: torch.Tensor, work: object, out_shape: torch.Size) -
     return _REAL_FINISH_DIM1(recv, work, out_shape)
 
 
-def _recording_finish_seq_major(recv: torch.Tensor, work: object) -> torch.Tensor:
-    # DIRECT_CONV=1（默认）时 q/k/v 的 _finish_short_conv、g/beta 的消费点（无条件）
-    # 走单拷贝 seq-major finish。
+def _recording_issue_seq_send(x: torch.Tensor, group: dist.ProcessGroup) -> tuple[torch.Tensor, object, torch.Size]:
+    _FLAG_ISSUES.append("issue")
+    return _REAL_ISSUE_SEQ_SEND(x, group)
+
+
+def _recording_finish_seq_send(recv: torch.Tensor, work: object) -> torch.Tensor:
+    # q/k/v 的 _finish_short_conv 与 g/beta 的消费点都走 view finish。
     _FLAG_FENCES.append("finish_seq")
-    return _REAL_FINISH_SEQ_MAJOR(recv, work)
+    return _REAL_FINISH_SEQ_SEND(recv, work)
 
 
 def _make_blocking_recorder(tag: str) -> Callable[[torch.Tensor, int, int, DeviceMesh], torch.Tensor]:
@@ -756,8 +786,9 @@ def _install_flag_test_stubs(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(kda_module, "fused_kda_gate", _mock_fused_kda_gate)
     monkeypatch.setattr(kda_module, "_gate_param", _mock_gate_param)
     monkeypatch.setattr(kda_lever, "issue_ulysses_dim1", _recording_issue)
+    monkeypatch.setattr(kda_lever, "issue_ulysses_dim1_seq_send", _recording_issue_seq_send)
     monkeypatch.setattr(kda_lever, "finish_ulysses_dim1", _recording_finish)
-    monkeypatch.setattr(kda_lever, "finish_ulysses_dim1_seq_major", _recording_finish_seq_major)
+    monkeypatch.setattr(kda_lever, "finish_ulysses_dim1_seq_send", _recording_finish_seq_send)
     for tag, name in _BLOCKING_WRAPPERS:
         monkeypatch.setattr(kda_module, name, _make_blocking_recorder(tag))
 
@@ -827,28 +858,34 @@ class TestKdaSpFinishShortConv:
 
 
 class TestKdaSpDeferFlagHandling:
-    """调度 lever 常量（DEFER/DIRECT_CONV）的分支选择（主进程 1-rank gloo，world==1 a2a 早退）。"""
+    """调度 lever 常量（DEFER）的分支选择（主进程 1-rank gloo，world==1 a2a 早退）。"""
 
     def test_flag_selects_schedule_branches(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        dist.init_process_group("gloo", store=dist.FileStore(str(tmp_path / "gloo_store"), 1), rank=0, world_size=1)
+        if _ON_NPU:
+            import torch_npu  # noqa: F401
+
+            torch.npu.set_device(0)
+        backend = "hccl" if _ON_NPU else "gloo"
+        dist.init_process_group(backend, store=dist.FileStore(str(tmp_path / "gloo_store"), 1), rank=0, world_size=1)
         try:
             _install_flag_test_stubs(monkeypatch)
             _reset_records()
             module = _build_kda_layer()
-            mesh = init_device_mesh("cpu", (1,))
-            ids = torch.randint(0, 100, (1, _S_LOC))
-            seq_ctx = SequenceContext.from_input_ids((ids,), sp_mesh=mesh, device="cpu").split(mesh)
-            hidden = torch.randn(1, _S_LOC, _HIDDEN, dtype=torch.float32)
+            if _ON_NPU:
+                module = module.to(_TEST_DEVICE)
+            mesh = init_device_mesh(_TEST_DEVICE, (1,))
+            ids = torch.randint(0, 100, (1, _S_LOC), device=_TEST_DEVICE)
+            seq_ctx = SequenceContext.from_input_ids((ids,), sp_mesh=mesh, device=_TEST_DEVICE).split(mesh)
+            hidden = torch.randn(1, _S_LOC, _HIDDEN, dtype=torch.float32, device=_TEST_DEVICE)
 
             monkeypatch.setattr(kda_lever, "SP_A2A_DEFER", True)
-            monkeypatch.setattr(kda_lever, "SP_A2A_DIRECT_CONV", True)
             _FLAG_ISSUES.clear()
             _FLAG_FENCES.clear()
             _FLAG_BLOCKING.clear()
             out = module.forward_for_sp(hidden, seq_ctx)
             assert out["projected_output"].shape == (1, _S_LOC, _HIDDEN)
             assert len(_FLAG_ISSUES) == 6, _FLAG_ISSUES  # q / k / v / g / beta / out
-            # q/k/v 走 seq-major finish（DIRECT_CONV=1 默认）、g/beta 无条件走 seq-major finish，
+            # q/k/v 经 _finish_short_conv、g/beta 在消费点，全部走 view finish（seq-send 单路径）；
             # out 走 head-major finish。
             assert sorted(_FLAG_FENCES) == sorted(["finish_seq"] * 5 + ["finish"] * 1), _FLAG_FENCES
             assert _FLAG_BLOCKING == [], _FLAG_BLOCKING
