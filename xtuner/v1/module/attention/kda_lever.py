@@ -7,39 +7,43 @@ the lever bodies live here. Each lever is a kill switch: setting its env to
 and every
 lever is bit-identical in the values it produces -- they only move *when the
 host waits*, *which copy does the layout work*, or *who recomputes a
-derivation*. The one hardwired exception is the g/beta consumption-point finish
-in ``sp_deferred_projections`` (its env gate was removed after an on-box A/B):
-``SP_A2A_DEFER=0`` is its only fallback, and that blocking path is
-value-correct but deliberately keeps the fla_npu ``input_guard`` clone tax
-(~0.7 s/step at 16 NPU).
+derivation*. The whole deferred-projection path (seq-send issue + view finish
+for q/k/v/g/beta alike) is hardwired: ``SP_A2A_DEFER=0`` is its only
+fallback, and that blocking path is value-correct but deliberately keeps the
+fla_npu ``input_guard`` clone tax (~0.7 s/step at 16 NPU).
 
 - ``SP_A2A_DEFER`` (``XTUNER_KDA_SP_A2A_DEFER``, default ``1``):
   ``sp_deferred_projections`` / ``sp_deferred_output`` issue each Ulysses a2a
   as soon as its input is projected and fence it at its consumer
   (``xtuner.v1.ops.comm.ulysses_dispatch``), so the five forward collectives
   share the wire instead of serializing behind per-call fences, and the
-  reverse a2a travels while the gate GEMMs run. Same collectives and glue as
-  the blocking schedule -- only the wait points move.
+  reverse a2a travels while the gate GEMMs run. Same value movement as the
+  blocking schedule -- the deferred path sends sequence-major and finishes
+  with views, the blocking path keeps the head-major glue and its transpose
+  copies; only the wait points and the layout work move.
 - ``CU_HOST_LIST`` (``XTUNER_KDA_CU_HOST_LIST``, default ``1``):
   ``cu_seqlens_arg`` hands the conv/chunk kernels the host list
   ``SequenceContext`` materialized at construction instead of the device
   tensor, removing one blocking D2H sync per kernel call. The kernels call
   ``.tolist()`` on a tensor every invocation; the host list is the same
   values with no sync. Non-NPU backends keep the device tensor.
-- ``SP_A2A_DIRECT_CONV`` (``XTUNER_KDA_SP_A2A_DIRECT_CONV``, default ``1``):
-  the q/k/v a2a results are consumed with the single-copy seq-major finish
-  (``finish_ulysses_dim1_seq_major``) instead of the head-major finish +
-  ``transpose(1, 2).contiguous()`` pair -- same values, one permutation copy
-  saved forward and one saved backward per conv. g/beta's consumption points
-  use the same seq-major finish unconditionally (no flag): the head-major
-  finish's transposed view reaches the chunk kernel as a non-contiguous
-  tensor that fla_npu's ``input_guard`` clones on every call (two 64 MiB
-  clones per KDA layer invocation at the training shapes, ~650-840 ms/step
-  wall-clock at 16 NPU when present).
 - ``PARAM_CACHE`` (``XTUNER_KDA_PARAM_CACHE``, default ``1``):
   ``cached_gate_param`` skips re-deriving the fp32 form of long-lived
   forget-gate parameters on every call (~2.4k materialize chains per training
   step at 30B/128K).
+- Deferred-projection a2as issue straight from the sequence-major projections
+  (``issue_ulysses_dim1_seq_send``) and every finish glue is a view, removing
+  the forward full-tensor permutation copy per a2a (the backward keeps its
+  regroup copy, but it lands directly in the input layout). The linear
+  backward receives a contiguous gradient where the head-major path handed it
+  a transposed view, so GEMM-backward accumulation order (and with it
+  grad_norm at bf16-rounding scale) differs from the head-major path.
+  Applies to the deferred schedule only (``SP_A2A_DEFER=1``); the blocking
+  schedule does not run these primitives. The g/beta consumption points never
+  use the head-major finish regardless: its transposed view reaches the chunk
+  kernel as a non-contiguous tensor that fla_npu's ``input_guard`` clones on
+  every call (two 64 MiB clones per KDA layer invocation at the training
+  shapes, ~650-840 ms/step wall-clock at 16 NPU when present).
 
 The ``XTUNER_KDA_SP_A2A_ASYNC`` gate lives in ``xtuner.v1.ops.comm.ulysses_dispatch``
 (consulted inside ``all_to_all.ulysses_all_to_all`` and the deferred primitives'
@@ -56,7 +60,12 @@ from typing import TYPE_CHECKING, Any
 import torch
 
 from xtuner.v1.data_proto import SequenceContext
-from xtuner.v1.ops.comm.ulysses_dispatch import finish_ulysses_dim1, finish_ulysses_dim1_seq_major, issue_ulysses_dim1
+from xtuner.v1.ops.comm.ulysses_dispatch import (
+    finish_ulysses_dim1,
+    finish_ulysses_dim1_seq_send,
+    issue_ulysses_dim1,
+    issue_ulysses_dim1_seq_send,
+)
 from xtuner.v1.utils.dtensor import materialize_full
 
 
@@ -69,9 +78,6 @@ SP_A2A_DEFER = os.environ.get("XTUNER_KDA_SP_A2A_DEFER", "1") == "1"
 
 # Host-list packed-sequence offsets (see ``cu_seqlens_arg``).
 CU_HOST_LIST = os.environ.get("XTUNER_KDA_CU_HOST_LIST", "1") == "1"
-
-# Single-copy seq-major a2a finish for the short convs (see ``_finish_short_conv``).
-SP_A2A_DIRECT_CONV = os.environ.get("XTUNER_KDA_SP_A2A_DIRECT_CONV", "1") == "1"
 
 # Param-derived fp32 cache (see ``cached_gate_param``).
 PARAM_CACHE = os.environ.get("XTUNER_KDA_PARAM_CACHE", "1") == "1"
@@ -204,11 +210,7 @@ def _finish_short_conv(
     cu_seqlens: torch.Tensor | list[int] | None,
 ) -> torch.Tensor:
     recv, work, out_shape = issued
-    if SP_A2A_DIRECT_CONV:
-        x = finish_ulysses_dim1_seq_major(recv, work)
-    else:
-        x = finish_ulysses_dim1(recv, work, out_shape)
-        x = x.transpose(1, 2).contiguous()
+    x = finish_ulysses_dim1_seq_send(recv, work)
 
     weight, bias = conv.materialize_weight_bias()
     weight = weight.chunk(sp_size, dim=0)[sp_rank]
@@ -251,26 +253,23 @@ def sp_deferred_projections(
     """
     group = sp_mesh.get_group()
     projection_size = attn.num_heads * attn.head_dim
-    q_local = attn.q_proj(hidden_states).transpose(1, 2)
-    dq = issue_ulysses_dim1(q_local, group)
-    k_local = attn.k_proj(hidden_states).transpose(1, 2)
-    dk = issue_ulysses_dim1(k_local, group)
-    v_local = attn.v_proj(hidden_states).transpose(1, 2)
-    dv = issue_ulysses_dim1(v_local, group)
+    # Issue straight from the sequence-major projections: the received buffers
+    # land sequence-major and every finish below is a view.
+    dq = issue_ulysses_dim1_seq_send(attn.q_proj(hidden_states), group)
+    dk = issue_ulysses_dim1_seq_send(attn.k_proj(hidden_states), group)
+    dv = issue_ulysses_dim1_seq_send(attn.v_proj(hidden_states), group)
     g_raw = attn.f_b_proj(attn.f_a_proj(hidden_states))
-    g_send = g_raw.view(batch_size, seq_len, projection_size).transpose(1, 2)
-    dg = issue_ulysses_dim1(g_send, group)
-    beta_send = attn.b_proj(hidden_states).float().transpose(1, 2)
-    dbeta = issue_ulysses_dim1(beta_send, group)
+    dg = issue_ulysses_dim1_seq_send(g_raw.view(batch_size, seq_len, projection_size), group)
+    dbeta = issue_ulysses_dim1_seq_send(attn.b_proj(hidden_states).float(), group)
 
     q = _finish_short_conv(attn.q_conv1d, dq, sp_rank, sp_size, cu_seqlens)
     k = _finish_short_conv(attn.k_conv1d, dk, sp_rank, sp_size, cu_seqlens)
     v = _finish_short_conv(attn.v_conv1d, dv, sp_rank, sp_size, cu_seqlens)
-    # Contiguous by construction; the head-major finish's transposed view would be
-    # cloned by the chunk kernel's input_guard on every call (see module docstring).
-    g_raw = finish_ulysses_dim1_seq_major(dg[0], dg[1])
+    # Contiguous by construction (pure view of the received buffer): the chunk
+    # kernel's input_guard never clones these inputs.
+    g_raw = finish_ulysses_dim1_seq_send(dg[0], dg[1])
+    beta = finish_ulysses_dim1_seq_send(dbeta[0], dbeta[1]).sigmoid()  # (B, L, H/sp)
     g_raw = g_raw.view(batch_size, seq_len * sp_size, attn.num_heads // sp_size, attn.head_dim)
-    beta = finish_ulysses_dim1_seq_major(dbeta[0], dbeta[1]).sigmoid()  # (B, L, H/sp)
     return q, k, v, g_raw, beta
 
 
