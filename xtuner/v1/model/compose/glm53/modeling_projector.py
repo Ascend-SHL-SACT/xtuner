@@ -14,7 +14,7 @@ from typing_extensions import override
 
 from xtuner.v1.config import FSDPConfig
 from xtuner.v1.model import BaseModel, TorchCompileOption
-from xtuner.v1.ops.act_fn import get_act_fn
+from xtuner.v1.ops.act_fn import get_gated_act_fn
 from xtuner.v1.utils.init_weight import default_init_weights
 
 from .glm53_config import Glm53ProjectorConfig
@@ -24,9 +24,7 @@ from .modeling_vision import init_world_mesh
 # The projector is one Conv2d downsample plus the merger's clamped-SwiGLU chain, with no
 # kernel dispatch or collective inside, so it takes a full graph.
 GLM53_PROJECTOR_COMPILE_CFG: dict[str, TorchCompileOption] = {
-    "xtuner.v1.model.compose.glm53.modeling_projector.Glm53Projector.forward": TorchCompileOption(
-        fullgraph=True
-    ),
+    "xtuner.v1.model.compose.glm53.modeling_projector.Glm53Projector.forward": TorchCompileOption(fullgraph=True),
 }
 
 
@@ -40,15 +38,15 @@ class Glm53VisionPatchMerger(nn.Module):
         self.up_proj = nn.Linear(dim, context_dim, bias=False)
         self.down_proj = nn.Linear(context_dim, dim, bias=False)
         self.act1 = nn.GELU()
-        self.act_fn = get_act_fn(config.hidden_act)
+        self.act_fn = get_gated_act_fn(config.hidden_act, config.swiglu_limit)
         self.swiglu_limit = config.swiglu_limit
 
     def forward(self, hidden_state: torch.Tensor) -> torch.Tensor:
         hidden_state = self.proj(hidden_state)
         hidden_state = self.act1(self.post_projection_norm(hidden_state))
-        gate = self.gate_proj(hidden_state).clamp(max=self.swiglu_limit)
-        up = self.up_proj(hidden_state).clamp(min=-self.swiglu_limit, max=self.swiglu_limit)
-        return self.down_proj(self.act_fn(gate) * up)
+        gate = self.gate_proj(hidden_state)
+        up = self.up_proj(hidden_state)
+        return self.down_proj(self.act_fn(gate, up))
 
 
 class Glm53Projector(BaseModel):
