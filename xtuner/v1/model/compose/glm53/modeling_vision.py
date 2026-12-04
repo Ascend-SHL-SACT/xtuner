@@ -22,7 +22,7 @@ from xtuner.v1.data_proto.utils import pad_to_max_length, split_for_sequence_par
 from xtuner.v1.model import BaseModel, TorchCompileOption
 from xtuner.v1.model.utils.checkpointing import apply_activation_checkpointing
 from xtuner.v1.module import AttnOutputs
-from xtuner.v1.ops.act_fn import get_act_fn
+from xtuner.v1.ops.act_fn import get_gated_act_fn
 from xtuner.v1.ops.attn_imp import AttnOpOutputs, get_attn_impl_fn
 from xtuner.v1.ops.comm.all_to_all import ulysses_all_to_all
 from xtuner.v1.utils import XTUNER_DETERMINISTIC, get_device, get_torch_device_module
@@ -282,13 +282,13 @@ class Glm53VisionMLP(nn.Module):
         self.gate_proj = nn.Linear(config.hidden_size, config.intermediate_size, bias=config.attention_bias)
         self.up_proj = nn.Linear(config.hidden_size, config.intermediate_size, bias=config.attention_bias)
         self.down_proj = nn.Linear(config.intermediate_size, config.hidden_size, bias=config.attention_bias)
-        self.act_fn = get_act_fn(config.hidden_act)
+        self.act_fn = get_gated_act_fn(config.hidden_act, config.swiglu_limit)
         self.swiglu_limit = config.swiglu_limit
 
     def forward(self, hidden_state: torch.Tensor) -> torch.Tensor:
-        gate = self.gate_proj(hidden_state).clamp(max=self.swiglu_limit)
-        up = self.up_proj(hidden_state).clamp(min=-self.swiglu_limit, max=self.swiglu_limit)
-        return self.down_proj(self.act_fn(gate) * up)
+        gate = self.gate_proj(hidden_state)
+        up = self.up_proj(hidden_state)
+        return self.down_proj(self.act_fn(gate, up))
 
 
 class Glm53VisionAttention(nn.Module):
