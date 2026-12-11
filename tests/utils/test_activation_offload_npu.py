@@ -159,19 +159,101 @@ class TestActivationOffloadNpuAbandonedPasses:
                     x = block(x)
                 return x
 
+            parks = offload_mod._MAX_INFLIGHT_PASSES + 3
             with mock.patch.object(torch._dynamo.config, "disable", True):
                 with mock.patch.object(offload_mod.log_rank0, "warning") as warning:
                     passes: list[list] = []
-                    for _ in range(offload_mod._MAX_INFLIGHT_PASSES + 3):
+                    for _ in range(parks):
                         with torch.no_grad():
                             run(torch.randn(4, 8, device="cuda", dtype=torch.bfloat16, requires_grad=True))
                         passes = offload_mod._layer_offloads[("abandoned_toy", 0)]
                         assert len(passes) <= offload_mod._MAX_INFLIGHT_PASSES
-                # The bound was reached, the oldest pass was abandoned, and the pass numbering reused
-                # the freed index, so the pinned-buffer cache keys stay in the same small key space.
+                # The bound was reached and the oldest pass was abandoned, but a pass never takes
+                # the number of a dropped pass while earlier passes are still in flight, so the
+                # last pass keeps a number of its own and its pinned buffer is not another
+                # in-flight pass's copy.
                 assert warning.called
                 assert len(passes) == offload_mod._MAX_INFLIGHT_PASSES
-                assert passes[-1][0].key == f"abandoned_toy_act_hidden_0_{offload_mod._MAX_INFLIGHT_PASSES - 1}_0"
+                # The layer never drains in this test, so the last park is the last number.
+                assert passes[-1][0].key == f"abandoned_toy_act_hidden_0_{parks - 1}_0"
+                # A dropped pass releases its pinned buffers, so the cache keeps no more keys for
+                # the layer than the passes still in flight.
+                pin_cache = offload_mod.OffloadManager().pin_memory_cache
+                layer_keys = [key for key in pin_cache if key.startswith("abandoned_toy_act_hidden_0_")]
+                assert len(layer_keys) <= offload_mod._MAX_INFLIGHT_PASSES
         finally:
             offload_mod._layer_offloads.clear()
             offload_mod._chain_heads.pop("abandoned_toy", None)
+            pin_cache = offload_mod.OffloadManager().pin_memory_cache
+            for key in [key for key in pin_cache if key.startswith("abandoned_toy_")]:
+                pin_cache.pop(key, None)
+
+
+class TestActivationOffloadNpuParkScope:
+    """A park releases a tensor's whole storage (resize_(0)), so the selection is narrowed by
+    what else needs that storage. These run on CPU against the selector itself."""
+
+    def test_a_layer_parameter_is_never_parked(self):
+        module = torch.nn.Linear(4, 4, bias=False)
+        selected = [module.weight]
+        assert offload_mod._parkable_tensors(module, selected, (module.weight,), {}) == []
+
+    def test_a_view_of_a_layer_parameter_is_never_parked(self):
+        module = torch.nn.Linear(4, 4, bias=False)
+        view = module.weight[:2]
+        # The view shares the parameter's storage, so the origin check covers it.
+        assert offload_mod._parkable_tensors(module, [view], (view,), {}) == []
+
+    def test_a_frozen_layer_parameter_is_never_parked(self):
+        module = torch.nn.Linear(4, 4, bias=False)
+        module.weight.requires_grad_(False)
+        # requires_grad cannot tell a parameter from an activation (a training step's layer
+        # input requires grad too), so a frozen parameter is caught by its origin alone.
+        assert offload_mod._parkable_tensors(module, [module.weight], (module.weight,), {}) == []
+
+    def test_an_unselected_view_on_the_storage_blocks_the_park(self):
+        module = torch.nn.Linear(4, 4, bias=False)
+        x = torch.randn(4, 4)
+        view = x[:2]
+        # The call holds a view that was not selected; parking the storage would release it too.
+        assert offload_mod._parkable_tensors(module, [x], (x, view), {}) == []
+
+    def test_a_storage_is_parked_once(self):
+        module = torch.nn.Linear(4, 4, bias=False)
+        x = torch.randn(4, 4)
+        view = x[:2]
+        # Both are selected and share one storage: only the first is parked, the other is
+        # refilled with it.
+        parkable = offload_mod._parkable_tensors(module, [x, view], (x, view), {})
+        assert parkable == [x]
+
+    def test_a_plain_activation_is_still_parked(self):
+        module = torch.nn.Linear(4, 4, bias=False)
+        x = torch.randn(4, 4, requires_grad=True)
+        # A training step's layer input requires grad; that must not narrow the selection.
+        assert offload_mod._parkable_tensors(module, [x], (x,), {}) == [x]
+
+    def test_an_unrelated_argument_does_not_block_the_park(self):
+        module = torch.nn.Linear(4, 4, bias=False)
+        x = torch.randn(4, 4)
+        other = torch.randn(4, 4)
+        assert offload_mod._parkable_tensors(module, [x], (x,), {"mask": other}) == [x]
+
+
+class TestActivationOffloadNpuRefillDiag:
+    """The gate reads no free memory on the cached branch, so a cached decision must not fold a
+    missing reading into the minimum."""
+
+    def test_a_cached_decision_after_a_measured_one_does_not_raise(self):
+        diag = offload_mod._RefillDiag()
+        diag.gate(None, 1, True)
+        diag.gate(12345, 1, True)
+        diag.gate(None, 1, False)
+        assert diag.free_min == 12345
+
+
+class TestActivationOffloadNpuEvictedReplay:
+    """An evicted pass is recognised from the storage it released, not from the byte count alone."""
+
+    def test_an_empty_replay_input_is_not_reported_as_evicted(self):
+        offload_mod._ensure_hidden_resident("empty_toy", 0, torch.empty(0, dtype=torch.bfloat16))

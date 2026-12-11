@@ -1,57 +1,49 @@
-# Copyright (c) OpenMMLab. All rights reserved.
-"""Hook-based activation (hidden-state) offload on NPU.
+"""Park each decoder layer's input hidden states to pinned host memory for the
+reentrant-checkpoint NPU path, and refill them at the replay entry.
 
-The legacy ``XTUNER_ACTIVATION_OFFLOAD`` path offloads each offload-scope
-layer's input hidden states through the ``async_save_on_cpu`` saved-tensors
-window. Under the reentrant checkpointing used by GLM-5.2 the window does pack
-those hidden states (the checkpoint frame saves its tensor inputs), but the
-``OffloadManager`` bookkeeping strands device memory exactly where the step's
-allocated peak sits:
+The legacy ``XTUNER_ACTIVATION_OFFLOAD`` saved-tensors window cannot own these
+tensors: under reentrant checkpointing the recomputed
+forward's inputs are held by the checkpoint machinery itself, outside any
+saved-tensors hook. This mechanism instead owns the layer-input hidden states
+independently, via forward pre/post hooks on the decoder blocks:
 
-- block 0's ``may_npu_tensors`` entry is removed only by the
-  ``del_may_npu_tensor`` call for ``block_idx = -1``, which never runs, so the
-  first offloaded layer's hidden states stay referenced through the rest of
-  backward and into the next step;
-- the final block's ``items`` entries are consumed only by a later block's
-  prefetch, which does not exist, so the last offloaded layer's hidden states
-  stay referenced from their forward until the same layer packs again in the
-  next step;
-- the final block is also never evacuated during forward (evacuation is
-  triggered by the next block's pack), so it is not offloaded at all.
+- XTUNER_ACTIVATION_OFFLOAD_NPU=1 gates the whole mechanism; while the gate is
+  on it owns the hidden states independently of the legacy window (the model
+  shadows ``_saved_tensors_offload_ctx`` so the window stops capturing floats);
+- the no_grad original forward parks each layer's input: the pre-hook launches
+  an async D2H into pinned, cached CPU memory on a dedicated offload stream
+  (overlapping the whole layer's compute), and the post-hook releases the device
+  storage without ordering compute behind the copy (record_stream defers block
+  reuse until the copy completes);
+- the grad-enabled checkpoint replay refills at the layer entry (H2D back into
+  the same storage, whose ``_cdata`` survives the park's ``resize_(0)``) with the
+  previous layer's refill prefetched so the H2D overlaps the replayed compute; the
+  prefetch is skipped only when the allocator holds no cached block for the refill
+  and the device cannot spare it plus a margin (``XTUNER_ACT_PREFETCH_FREE_MB``),
+  in which case the refill blocks the replay on its whole copy;
+- the registry is keyed (chain_id, layer_idx) with pass indices for multiple
+  micro-batches, and layers outside checkpoint scope stay inert.
 
-This module replaces the hidden-state path with the park/refill hook pattern
-of ``dsa_topk_offload_npu.py``, split for transfer overlap: a forward pre-hook
-launches an async D2H copy of the layer input on the no_grad original forward
-(the copy hides behind the layer's own compute) and the matching post-hook
-releases the device storage once the copy is done; the same pre-hook refills
-the storage at the grad-enabled replay entry, which is exactly where the
-replay's first op consumes it, while prefetching the previous layer's refill
-so its H2D overlaps with the current replay. The refill pops the registry
-entry, so no reference can outlive consumption. Integer DSA ids tensors keep
-flowing through the legacy window untouched (see
-``make_activation_offload_npu_ctx``).
-
-Gated by ``XTUNER_ACTIVATION_OFFLOAD_NPU=1``. While the gate is on, this
-mechanism owns the hidden states independently of ``XTUNER_ACTIVATION_OFFLOAD``
-(the legacy env then only affects block-index counting and the ids window).
-
-Registration is chained: each ``register_activation_offload_npu_hooks`` call
-wires one module chain (the GLM-5.2/5.3 text decoder layers, the GLM-5.3-Flash
-vision tower's recompute-scope blocks, ...) under its own ``chain_id``, so
-several chains coexist -- parking and refilling independently, without
-colliding in the shared registry or the pinned-buffer cache.
+The pinned buffers and the per-device offload stream are shared with
+``activation_offload.OffloadManager`` / ``SwapTensor`` (the host side of the
+same primitives), so the N-gram table's hosted lookups and this mechanism
+serialize their DMA instead of contending.
 """
 
+from __future__ import annotations
+
 import os
-from collections import OrderedDict, deque
+import time
+from collections import Counter, OrderedDict, deque
 from collections.abc import Sequence
 from contextlib import AbstractContextManager
 from functools import partial
 from typing import TYPE_CHECKING, Any, Callable
 
 import torch
+from mmengine.dist import get_rank
 
-from xtuner.v1.utils import log_rank0
+from xtuner.v1.utils import get_torch_device_module, log_rank0
 from xtuner.v1.utils.activation_offload import OffloadManager, SwapTensor
 
 
@@ -91,10 +83,8 @@ def register_activation_offload_npu_hooks(
     """Register the hidden-state park/refill hooks on the raw decoder layers.
 
     Called once per module chain before activation checkpointing wraps its
-    layers -- from GLM-5.2 ``_configure_model_specific_layers`` for the text
-    decoder layers, and from the GLM-5.3-Flash vision tower for its
-    recompute-scope blocks. The hooks keep the same module objects, so both
-    fire inside the checkpoint boundary:
+    layers. The hooks keep the same module objects, so both fire inside the
+    checkpoint boundary:
 
     - a pre-hook on every layer at or after ``first_offload_layer`` launches an
       async D2H copy of the layer-input hidden states into CPU pinned memory
@@ -102,7 +92,7 @@ def register_activation_offload_npu_hooks(
       element), and the matching post-hook releases the device storage without
       ordering compute behind the copy: the release records the copy stream on
       the tensor so the allocator defers reuse of the block until the copy has
-      completed behind the layer's own compute (d2h doc 2.4);
+      completed behind the layer's own compute;
     - the same pre-hook refills the storage at the grad-enabled replay entry,
       right before the replay's first op reads it, and prefetches the previous
       layer's refill so the H2D overlaps with the current layer's replayed
@@ -151,6 +141,7 @@ def register_activation_offload_npu_hooks(
         )
         registered.append(layer_idx)
     _chain_heads[chain_id] = max(registered) if registered else None
+    _chain_tails[chain_id] = min(registered) if registered else None
     log_rank0.info(
         f"Activation offload (NPU) registered on chain {chain_id!r} layers {registered}: layer-input hidden states "
         "are copied to CPU pinned memory asynchronously at the no_grad forward entry (launched before the layer "
@@ -290,6 +281,14 @@ _offload_streams: dict[int, torch.cuda.Stream] = {}
 # wrap set: the recompute decision depends on the FSDP config, which is not
 # available until fully_shard.
 _chain_heads: dict[str, int | None] = {}
+# Per chain: the lowest registered layer, the last one replayed in backward
+# order. Only read by the per-micro-batch refill diagnostics.
+_chain_tails: dict[str, int | None] = {}
+# Per layer: how many passes have been parked since its last pass left. A
+# pass takes this count as its number while earlier passes of the layer are
+# still in flight, so that it never takes the number of a pass that was
+# dropped at the cap: the number names a pinned buffer (see _park_launch).
+_parked_since_drained: Counter[tuple[str, int]] = Counter()
 
 
 def _park_layer_input_after_forward(
@@ -311,6 +310,67 @@ def _park_layer_input_after_forward(
     if not module.training or torch.is_grad_enabled():
         return
     _park_finish(chain_id, layer_idx)
+
+
+def _call_tensors(values: Any) -> list[torch.Tensor]:
+    """Every tensor among the values, looking into lists and tuples one level deep (list[torch.Tensor]).
+
+    Args:
+        values (Any): The arguments of a layer call, positional or keyword.
+    """
+    tensors: list[torch.Tensor] = []
+    for value in values:
+        if isinstance(value, torch.Tensor):
+            tensors.append(value)
+        elif isinstance(value, (list, tuple)):
+            tensors.extend(item for item in value if isinstance(item, torch.Tensor))
+    return tensors
+
+
+def _parkable_tensors(
+    module: torch.nn.Module,
+    selected: list[torch.Tensor],
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> list[torch.Tensor]:
+    """The selected input tensors whose storage a park may release (list[torch.Tensor]).
+
+    A park releases the whole storage of a tensor until the replay refills it
+    (``resize_(0)``), so the selection is narrowed by what else needs that storage:
+
+    - the storage of a layer's own parameters and buffers is never parked, because the
+      optimizer reads and writes it: a parameter is told apart from an activation by
+      its origin, not by its attributes -- the layer input of a training step also
+      requires grad, so that flag cannot tell the two apart;
+    - a storage is not parked when the same call holds another tensor on it that was
+      not selected, because that tensor would be released with it.
+
+    A storage is released once: of the selected tensors on one storage only the first
+    is parked, and the others are refilled with it.
+
+    Args:
+        module (torch.nn.Module): The layer about to be called.
+        selected (list[torch.Tensor]): The tensors the call selected for parking.
+        args (tuple[Any, ...]): The positional arguments of the layer call.
+        kwargs (dict[str, Any]): The keyword arguments of the layer call.
+    """
+    selected_storages = {tensor.untyped_storage()._cdata for tensor in selected}
+    owned = {parameter.untyped_storage()._cdata for parameter in module.parameters()}
+    owned.update(buffer.untyped_storage()._cdata for buffer in module.buffers())
+    shared = {
+        tensor.untyped_storage()._cdata
+        for tensor in _call_tensors([*args, *kwargs.values()])
+        if tensor.untyped_storage()._cdata in selected_storages and not any(tensor is s for s in selected)
+    }
+    parkable: list[torch.Tensor] = []
+    seen: set[int] = set()
+    for tensor in selected:
+        storage = tensor.untyped_storage()._cdata
+        if storage in owned or storage in shared or storage in seen:
+            continue
+        seen.add(storage)
+        parkable.append(tensor)
+    return parkable
 
 
 def _forward_input_pre_hook(
@@ -339,7 +399,12 @@ def _forward_input_pre_hook(
         return
     if hidden_states is None:
         return
-    _park_launch(chain_id=chain_id, layer_idx=layer_idx, hidden_states=hidden_states)
+    parkable = _parkable_tensors(
+        module, hidden_states if isinstance(hidden_states, list) else [hidden_states], args, kwargs
+    )
+    if not parkable:
+        return
+    _park_launch(chain_id=chain_id, layer_idx=layer_idx, hidden_states=parkable)
 
 
 @torch.compiler.disable
@@ -352,11 +417,14 @@ def _park_launch(*, chain_id: str, layer_idx: int, hidden_states: torch.Tensor |
     # by the checkpoint frames; _ensure_hidden_resident restores their storage
     # before the replay reads them.
     #
-    # Each park takes the next pass index of the layer (see _layer_offloads). A
+    # Each park takes the next pass number of the layer (see _layer_offloads). A
     # pass that never reaches its backward -- a forward_only pass or a step
     # aborted between forward and backward -- cannot be dropped at the next
     # park without breaking its own replay, so it is bounded instead: past
     # _MAX_INFLIGHT_PASSES the oldest pass is abandoned.
+    diag = _refill_diag()
+    if diag is not None and layer_idx == _chain_tails.get(chain_id):
+        diag.forward_started()
     passes = _layer_offloads.setdefault((chain_id, layer_idx), [])
     if len(passes) >= _MAX_INFLIGHT_PASSES:
         dropped = passes.pop(0)
@@ -364,7 +432,23 @@ def _park_launch(*, chain_id: str, layer_idx: int, hidden_states: torch.Tensor |
             f"Activation offload (NPU): layer {layer_idx} of chain {chain_id!r} held {_MAX_INFLIGHT_PASSES} "
             f"passes; dropped the oldest ({len(dropped)} parked tensor(s)) whose replay cannot run."
         )
-    pass_idx = len(passes)
+        # A dropped pass is never refilled, so its pinned buffers are dead weight. The cache
+        # keeps one buffer per key forever and the pass numbers keep growing, so without this
+        # release every abandoned park would leave a full-size pinned buffer behind for good.
+        # The copies into those buffers may still be in flight and record_stream cannot cover a
+        # host buffer, so drain the offload stream before dropping the references.
+        for swap_tensor in dropped:
+            offload_stream(swap_tensor.tensor.device).synchronize()
+        pin_cache = OffloadManager().pin_memory_cache
+        for swap_tensor in dropped:
+            pin_cache.pop(swap_tensor.key, None)
+        dropped.clear()
+    # The count restarts when the layer holds no pass, so that a layer whose
+    # every pass is replayed keeps reusing the same few pinned buffers.
+    if not passes:
+        _parked_since_drained.pop((chain_id, layer_idx), None)
+    pass_idx = _parked_since_drained[(chain_id, layer_idx)]
+    _parked_since_drained[(chain_id, layer_idx)] += 1
     swap_tensors: list[SwapTensor] = []
     # Register before parking so a mid-loop failure cannot strand a launched
     # copy without a visible owner: the partial entry stays visible to
@@ -379,8 +463,8 @@ def _park_launch(*, chain_id: str, layer_idx: int, hidden_states: torch.Tensor |
         key = f"{chain_id}_act_hidden_{layer_idx}_{pass_idx}_{mb_idx}"
         tensor_cpu = OffloadManager().get_or_create_pin_memory(key, hidden.shape, hidden.dtype)
         swap_tensor = SwapTensor(hidden, key, tensor_cpu=tensor_cpu)
-        # d2h doc 2.2: one ordering gate per copy. launch_d2h records an event on
-        # the current stream and makes the offload stream wait on it before the
+        # One ordering gate per copy: launch_d2h records an event on the
+        # current stream and makes the offload stream wait on it before the
         # copy, so an extra wait_stream here would be a redundant second gate.
         swap_tensor.launch_d2h(offload_stream(hidden.device))
         swap_tensors.append(swap_tensor)
@@ -389,8 +473,8 @@ def _park_launch(*, chain_id: str, layer_idx: int, hidden_states: torch.Tensor |
 @torch.compiler.disable
 def _park_finish(chain_id: str, layer_idx: int) -> None:
     # Complete the evacuation _park_launch started: release the device storage
-    # without ordering compute behind the in-flight D2H copies (d2h doc 2.4:
-    # record_stream makes the allocator defer reuse of the released block until
+    # without ordering compute behind the in-flight D2H copies
+    # (record_stream makes the allocator defer reuse of the released block until
     # the offload stream's copy completes, so compute keeps launching and any
     # later allocation simply gets a different block). The registry entry is
     # kept: the replay refill pops it. Swaps whose copy never launched (stat
@@ -423,6 +507,8 @@ def _park_finish(chain_id: str, layer_idx: int) -> None:
         # alias.
         for swap_tensor in swap_tensors:
             if swap_tensor.stat == "host":
+                if not _prefetch_affordable(swap_tensor):
+                    continue
                 swap_tensor.prefetch_launch_h2d(offload_stream(swap_tensor.tensor.device), True)
 
 
@@ -452,6 +538,7 @@ def _ensure_hidden_resident(
     # runs with grad enabled in the original forward, calls this pre-hook and
     # misses (unwrapped layers never park), and this prefetch is the only
     # callback between the head's park and the backward replay.
+    diag = _refill_diag()
     tensors = hidden_states if isinstance(hidden_states, list) else [hidden_states]
     wanted = {tensor.untyped_storage()._cdata for tensor in tensors if isinstance(tensor, torch.Tensor)}
     passes = _layer_offloads.get((chain_id, layer_idx))
@@ -483,8 +570,20 @@ def _ensure_hidden_resident(
                 if swap_tensor.stat == "host":
                     # Async H2D on the offload stream (records h2d_event and
                     # keeps the storage alive for the copy via record_stream).
+                    if not _prefetch_affordable(swap_tensor):
+                        continue
                     swap_tensor.prefetch_launch_h2d(offload_stream(swap_tensor.tensor.device), True)
     if swap_tensors is None:
+        # A zero-size storage under a tensor that still has elements means the replay's
+        # input was parked and its pass was evicted (cap) before this replay: continuing
+        # would read the zero-size storage on the device. An input with no elements was
+        # never parked and must not be reported as evicted. Never-registered layers always
+        # miss through this branch with live, full-size inputs.
+        if any(isinstance(t, torch.Tensor) and t.numel() > 0 and t.untyped_storage().nbytes() == 0 for t in tensors):
+            raise RuntimeError(
+                f"activation offload: replay input of chain {chain_id!r} layer {layer_idx} was evicted "
+                "before its backward replay; raise _MAX_INFLIGHT_PASSES."
+            )
         return
 
     for swap_tensor in swap_tensors:
@@ -501,14 +600,21 @@ def _ensure_hidden_resident(
         # fallback now — the highest wrapped layer is prefetched either by its
         # own post-hook or by the pre-hook of the unwrapped layer above it, so
         # a first replayed layer normally takes the event-wait path above.
-        # d2h doc 3.5/3.6: re-extend the H2D target block on the working
-        # stream, never inside the copy-stream context (cross-stream pool
-        # stranding); launch_h2d(flag=False) below then only copies.
+        # Re-extend the H2D target block on the working stream, never inside the copy-stream context (cross-stream pool
+        # stranding); launch_h2d(flag=False) below then only copies. The
+        # re-extension itself must attribute its allocator call to the tensor's
+        # allocation stream, or the per-stream free-block pool misses the
+        # parked block and maps a fresh segment.
         stream.wait_stream(working_stream)
-        swap_tensor.tensor.storage().resize_(swap_tensor.storage_size)
+        with torch.cuda.stream(swap_tensor.alloc_stream):
+            swap_tensor.tensor.storage().resize_(swap_tensor.storage_size)
         with torch.cuda.stream(stream):
             swap_tensor.launch_h2d(stream, False, stream)
         working_stream.wait_stream(stream)
+        if diag is not None:
+            diag.blocking_refill()
+    if diag is not None:
+        diag.refilled(layer_idx, _chain_tails.get(chain_id), swap_tensors[0].tensor.device)
 
 
 def offload_stream(device: torch.device) -> torch.cuda.Stream:
@@ -516,7 +622,7 @@ def offload_stream(device: torch.device) -> torch.cuda.Stream:
 
     The activation offload and the DSA top-k offload issue all their D2H/H2D
     copies on the same per-device stream, so the two mechanisms' DMA traffic is
-    serialized instead of contending on two concurrent streams (d2h doc 4.4).
+    serialized instead of contending on two concurrent streams.
 
     Args:
         device (torch.device): Device whose offload stream is requested.
@@ -528,6 +634,166 @@ def offload_stream(device: torch.device) -> torch.cuda.Stream:
     if device_idx not in _offload_streams:
         _offload_streams[device_idx] = torch.cuda.Stream(device=device_idx)
     return _offload_streams[device_idx]
+
+
+_MIB = 1 << 20
+# Free device memory, in MiB, that the device keeps besides a refill block the
+# allocator's cache cannot serve and the prefetch maps a layer ahead of the
+# replay. An empirical floor, not the transient of a replayed layer (which is
+# larger): refills that map memory are rare once the cache is warm.
+_DEFAULT_PREFETCH_FREE_MARGIN_MB = 1024
+
+
+def _prefetch_free_margin() -> int:
+    """Free memory to keep on the device next to a refill the cache cannot serve, in bytes (int)."""
+    raw = os.getenv("XTUNER_ACT_PREFETCH_FREE_MB")
+    if raw is None:
+        return _DEFAULT_PREFETCH_FREE_MARGIN_MB * _MIB
+    if not raw.isdecimal():
+        raise ValueError(f"XTUNER_ACT_PREFETCH_FREE_MB must be a whole number of MiB, got {raw!r}")
+    return int(raw) * _MIB
+
+
+def _prefetch_affordable(swap_tensor: SwapTensor) -> bool:
+    """Whether the previous layer's refill may be prefetched (bool).
+
+    The prefetch re-extends the parked storage one layer before the replay
+    reads it. Served from the allocator's cache it maps nothing and costs the
+    device nothing; only a refill the cache cannot serve maps the block, and
+    that one is afforded while the device keeps it plus the margin free.
+
+    Known limitation: the cache is compared by its free bytes in total, not by
+    whether one block of the refill's size is free. If the free bytes are
+    fragmented, the prefetch branch is taken although ``free`` was never
+    consulted and the re-extension maps device memory without the margin's
+    protection; correctness is unaffected, the refill still completes.
+
+    Args:
+        swap_tensor (SwapTensor): The parked layer input whose storage the
+            prefetch would re-extend.
+    """
+    device_module = get_torch_device_module()
+    device = swap_tensor.tensor.device
+    device_idx = device.index if device.index is not None else device_module.current_device()
+    needed = swap_tensor.storage_size * swap_tensor.tensor.element_size()
+    cached = device_module.memory_reserved(device_idx) - device_module.memory_allocated(device_idx)
+    diag = _refill_diag()
+    if cached >= needed:
+        # The cache decides on its own; the device's free memory is read only
+        # when the diagnostics want the figure.
+        affordable = True
+        free = device_module.mem_get_info(device_idx)[0] if diag is not None else None
+    else:
+        free, _total = device_module.mem_get_info(device_idx)
+        affordable = free >= needed + _prefetch_free_margin()
+    if diag is not None:
+        diag.gate(free, cached, affordable)
+    return affordable
+
+
+_DIAG_ENV = os.getenv("XTUNER_ACT_OFFLOAD_DIAG", "0") == "1"
+_diag: _RefillDiag | None = None
+_diag_rank0: bool | None = None
+
+
+class _RefillDiag:
+    # Rank-0 counters of one micro-batch's refills, logged at the last replayed
+    # layer of a chain. Built on the first prefetch decision when
+    # XTUNER_ACT_OFFLOAD_DIAG=1 is set; every other rank and configuration keeps
+    # `_diag` at None and runs none of this.
+
+    def __init__(self) -> None:
+        self.micro_batch = 0
+        self.prefetch = 0
+        self.skipped = 0
+        self.blocking = 0
+        self.free_min: int | None = None
+        self.cached_min: int | None = None
+        self.retries = 0
+        self.syncs = 0
+        # Host clocks of the running micro-batch: the first parked layer of its
+        # forward and the first replayed layer of its backward.
+        self.marks: dict[str, float] = {}
+        self.last_refill: float | None = None
+
+    def forward_started(self) -> None:
+        self.marks.setdefault("forward", time.perf_counter())
+
+    def gate(self, free: int | None, cached: int, affordable: bool) -> None:
+        # The cached branch reads no free memory, so a cached decision must not fold a
+        # missing reading into the minimum.
+        if free is not None:
+            self.free_min = free if self.free_min is None else min(self.free_min, free)
+        self.cached_min = cached if self.cached_min is None else min(self.cached_min, cached)
+        if affordable:
+            self.prefetch += 1
+        else:
+            self.skipped += 1
+
+    def blocking_refill(self) -> None:
+        self.blocking += 1
+
+    def refilled(self, layer_idx: int, tail: int | None, device: torch.device) -> None:
+        if "replay" not in self.marks:
+            self.marks["replay"] = time.perf_counter()
+            self.log_memory("forward done", device)
+        if layer_idx == tail:
+            self.log_micro_batch(device)
+
+    def log_memory(self, stage: str, device: torch.device) -> None:
+        free, total = _device_memory(device)
+        stats = get_torch_device_module().memory_stats()
+        reserved = stats.get("reserved_bytes.all.current", 0)
+        log_rank0.info(
+            f"Activation offload (NPU) micro-batch {self.micro_batch + 1} {stage}: device free {free / _MIB:.0f} "
+            f"MiB of {total / _MIB:.0f} MiB; torch reserved {reserved / _MIB:.0f} MiB, allocated "
+            f"{stats.get('allocated_bytes.all.current', 0) / _MIB:.0f} MiB, allocated or awaiting a stream "
+            f"{stats.get('active_bytes.all.current', 0) / _MIB:.0f} MiB, outside torch "
+            f"{(total - free - reserved) / _MIB:.0f} MiB"
+        )
+
+    def log_micro_batch(self, device: torch.device) -> None:
+        free, total = _device_memory(device)
+        stats = get_torch_device_module().memory_stats()
+        reserved = stats.get("reserved_bytes.all.current", 0)
+        allocated = stats.get("allocated_bytes.all.current", 0)
+        now = time.perf_counter()
+        marks, self.marks = self.marks, {}
+        forward, replay = marks.get("forward"), marks.get("replay")
+        # Host time from the previous micro-batch's last refill to this forward,
+        # inside the forward up to the first replay, and inside the replayed layers.
+        before = f"{forward - self.last_refill:6.2f}" if forward is not None and self.last_refill else "   -  "
+        head = f"{replay - forward:5.2f}" if forward is not None and replay is not None else "  -  "
+        loop = f"{now - replay:5.2f}" if replay is not None else "  -  "
+        self.last_refill = now
+        self.micro_batch += 1
+        log_rank0.info(
+            f"Activation offload (NPU) micro-batch {self.micro_batch}: prefetch {self.prefetch}, skipped "
+            f"{self.skipped}, blocking refills {self.blocking}; host s {before} | {head} | {loop}; device free "
+            f"{(self.free_min if self.free_min is not None else free) / _MIB:.0f} MiB at its lowest prefetch "
+            f"decision, {free / _MIB:.0f} MiB now; torch cached "
+            f"{(self.cached_min if self.cached_min is not None else 0) / _MIB:.0f} MiB at its lowest, reserved "
+            f"{reserved / _MIB:.0f} MiB, allocated {allocated / _MIB:.0f} MiB, allocated or awaiting a stream "
+            f"{stats.get('active_bytes.all.current', 0) / _MIB:.0f} MiB, outside torch "
+            f"{(total - free - reserved) / _MIB:.0f} MiB; allocator retries "
+            f"{stats.get('num_alloc_retries', 0) - self.retries}, full syncs "
+            f"{stats.get('num_sync_all_streams', 0) - self.syncs}"
+        )
+        self.prefetch = self.skipped = self.blocking = 0
+        self.free_min = self.cached_min = None
+        self.retries = stats.get("num_alloc_retries", 0)
+        self.syncs = stats.get("num_sync_all_streams", 0)
+
+
+def _refill_diag() -> _RefillDiag | None:
+    # The diagnostics live on rank 0 only: the refill decisions have the same
+    # shape on every rank and one rank's numbers tell the whole story.
+    global _diag, _diag_rank0
+    if _diag is None and _DIAG_ENV and _diag_rank0 is None:
+        _diag_rank0 = get_rank() == 0
+        if _diag_rank0:
+            _diag = _RefillDiag()
+    return _diag
 
 
 def _has_offload_hooks(layer: torch.nn.Module) -> bool:
@@ -675,6 +941,17 @@ class _VitFlashAttnSkipRecompute(torch.autograd.Function):
             sparse_mode=0,
         )
         return (grad_q, grad_k, grad_v) + (None,) * 10
+
+
+def _device_memory(device: torch.device) -> tuple[int, int]:
+    """Read the device's free and total memory in bytes (tuple[int, int]).
+
+    Args:
+        device (torch.device): Device to read; the current one if it names no index.
+    """
+    device_module = get_torch_device_module()
+    index = device.index if device.index is not None else device_module.current_device()
+    return device_module.mem_get_info(index)
 
 
 # ---------------------------------------------------------------------------

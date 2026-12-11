@@ -3,7 +3,9 @@
 from unittest import mock
 
 import pytest
+import torch
 
+from xtuner.v1.utils import activation_offload as offload_mod
 from xtuner.v1.utils.activation_offload import OffloadItem, OffloadManager, SingletonMeta
 
 
@@ -49,3 +51,16 @@ class TestOffloadManager:
             manager.clear_step()
         sync_mock.assert_called_once_with()
         assert not manager.items
+
+
+class TestAclrtMemcpyFallback:
+    """The raw H2D copy hands back to the dispatched copy wherever it cannot run, so a host without
+    libascendcl or without the NPU stream attribute keeps working."""
+
+    def test_a_stream_without_the_npu_handle_falls_back(self, monkeypatch):
+        monkeypatch.setattr(offload_mod, "_acl_lib", object())  # pretend libascendcl is loaded
+        assert offload_mod._aclrt_memcpy_h2d_async(torch.zeros(4), torch.ones(4), object()) is False
+
+    def test_a_host_without_libascendcl_falls_back(self, monkeypatch):
+        monkeypatch.setattr(offload_mod, "_acl_lib", False)
+        assert offload_mod._aclrt_memcpy_h2d_async(torch.zeros(4), torch.ones(4), object()) is False
