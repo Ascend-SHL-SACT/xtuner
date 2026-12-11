@@ -312,6 +312,67 @@ def _park_layer_input_after_forward(
     _park_finish(chain_id, layer_idx)
 
 
+def _call_tensors(values: Any) -> list[torch.Tensor]:
+    """Every tensor among the values, looking into lists and tuples one level deep (list[torch.Tensor]).
+
+    Args:
+        values (Any): The arguments of a layer call, positional or keyword.
+    """
+    tensors: list[torch.Tensor] = []
+    for value in values:
+        if isinstance(value, torch.Tensor):
+            tensors.append(value)
+        elif isinstance(value, (list, tuple)):
+            tensors.extend(item for item in value if isinstance(item, torch.Tensor))
+    return tensors
+
+
+def _parkable_tensors(
+    module: torch.nn.Module,
+    selected: list[torch.Tensor],
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> list[torch.Tensor]:
+    """The selected input tensors whose storage a park may release (list[torch.Tensor]).
+
+    A park releases the whole storage of a tensor until the replay refills it
+    (``resize_(0)``), so the selection is narrowed by what else needs that storage:
+
+    - the storage of a layer's own parameters and buffers is never parked, because the
+      optimizer reads and writes it: a parameter is told apart from an activation by
+      its origin, not by its attributes -- the layer input of a training step also
+      requires grad, so that flag cannot tell the two apart;
+    - a storage is not parked when the same call holds another tensor on it that was
+      not selected, because that tensor would be released with it.
+
+    A storage is released once: of the selected tensors on one storage only the first
+    is parked, and the others are refilled with it.
+
+    Args:
+        module (torch.nn.Module): The layer about to be called.
+        selected (list[torch.Tensor]): The tensors the call selected for parking.
+        args (tuple[Any, ...]): The positional arguments of the layer call.
+        kwargs (dict[str, Any]): The keyword arguments of the layer call.
+    """
+    selected_storages = {tensor.untyped_storage()._cdata for tensor in selected}
+    owned = {parameter.untyped_storage()._cdata for parameter in module.parameters()}
+    owned.update(buffer.untyped_storage()._cdata for buffer in module.buffers())
+    shared = {
+        tensor.untyped_storage()._cdata
+        for tensor in _call_tensors([*args, *kwargs.values()])
+        if tensor.untyped_storage()._cdata in selected_storages and not any(tensor is s for s in selected)
+    }
+    parkable: list[torch.Tensor] = []
+    seen: set[int] = set()
+    for tensor in selected:
+        storage = tensor.untyped_storage()._cdata
+        if storage in owned or storage in shared or storage in seen:
+            continue
+        seen.add(storage)
+        parkable.append(tensor)
+    return parkable
+
+
 def _forward_input_pre_hook(
     module: torch.nn.Module,
     args: tuple[Any, ...],
@@ -338,7 +399,12 @@ def _forward_input_pre_hook(
         return
     if hidden_states is None:
         return
-    _park_launch(chain_id=chain_id, layer_idx=layer_idx, hidden_states=hidden_states)
+    parkable = _parkable_tensors(
+        module, hidden_states if isinstance(hidden_states, list) else [hidden_states], args, kwargs
+    )
+    if not parkable:
+        return
+    _park_launch(chain_id=chain_id, layer_idx=layer_idx, hidden_states=parkable)
 
 
 @torch.compiler.disable

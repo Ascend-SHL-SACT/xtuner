@@ -178,3 +178,54 @@ class TestActivationOffloadNpuAbandonedPasses:
         finally:
             offload_mod._layer_offloads.clear()
             offload_mod._chain_heads.pop("abandoned_toy", None)
+
+
+class TestActivationOffloadNpuParkScope:
+    """A park releases a tensor's whole storage (resize_(0)), so the selection is narrowed by
+    what else needs that storage. These run on CPU against the selector itself."""
+
+    def test_a_layer_parameter_is_never_parked(self):
+        module = torch.nn.Linear(4, 4, bias=False)
+        selected = [module.weight]
+        assert offload_mod._parkable_tensors(module, selected, (module.weight,), {}) == []
+
+    def test_a_view_of_a_layer_parameter_is_never_parked(self):
+        module = torch.nn.Linear(4, 4, bias=False)
+        view = module.weight[:2]
+        # The view shares the parameter's storage, so the origin check covers it.
+        assert offload_mod._parkable_tensors(module, [view], (view,), {}) == []
+
+    def test_a_frozen_layer_parameter_is_never_parked(self):
+        module = torch.nn.Linear(4, 4, bias=False)
+        module.weight.requires_grad_(False)
+        # requires_grad cannot tell a parameter from an activation (a training step's layer
+        # input requires grad too), so a frozen parameter is caught by its origin alone.
+        assert offload_mod._parkable_tensors(module, [module.weight], (module.weight,), {}) == []
+
+    def test_an_unselected_view_on_the_storage_blocks_the_park(self):
+        module = torch.nn.Linear(4, 4, bias=False)
+        x = torch.randn(4, 4)
+        view = x[:2]
+        # The call holds a view that was not selected; parking the storage would release it too.
+        assert offload_mod._parkable_tensors(module, [x], (x, view), {}) == []
+
+    def test_a_storage_is_parked_once(self):
+        module = torch.nn.Linear(4, 4, bias=False)
+        x = torch.randn(4, 4)
+        view = x[:2]
+        # Both are selected and share one storage: only the first is parked, the other is
+        # refilled with it.
+        parkable = offload_mod._parkable_tensors(module, [x, view], (x, view), {})
+        assert parkable == [x]
+
+    def test_a_plain_activation_is_still_parked(self):
+        module = torch.nn.Linear(4, 4, bias=False)
+        x = torch.randn(4, 4, requires_grad=True)
+        # A training step's layer input requires grad; that must not narrow the selection.
+        assert offload_mod._parkable_tensors(module, [x], (x,), {}) == [x]
+
+    def test_an_unrelated_argument_does_not_block_the_park(self):
+        module = torch.nn.Linear(4, 4, bias=False)
+        x = torch.randn(4, 4)
+        other = torch.randn(4, 4)
+        assert offload_mod._parkable_tensors(module, [x], (x,), {"mask": other}) == [x]
