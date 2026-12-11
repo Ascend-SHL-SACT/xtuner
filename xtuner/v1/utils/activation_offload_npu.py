@@ -432,6 +432,17 @@ def _park_launch(*, chain_id: str, layer_idx: int, hidden_states: torch.Tensor |
             f"Activation offload (NPU): layer {layer_idx} of chain {chain_id!r} held {_MAX_INFLIGHT_PASSES} "
             f"passes; dropped the oldest ({len(dropped)} parked tensor(s)) whose replay cannot run."
         )
+        # A dropped pass is never refilled, so its pinned buffers are dead weight. The cache
+        # keeps one buffer per key forever and the pass numbers keep growing, so without this
+        # release every abandoned park would leave a full-size pinned buffer behind for good.
+        # The copies into those buffers may still be in flight and record_stream cannot cover a
+        # host buffer, so drain the offload stream before dropping the references.
+        for swap_tensor in dropped:
+            offload_stream(swap_tensor.tensor.device).synchronize()
+        pin_cache = OffloadManager().pin_memory_cache
+        for swap_tensor in dropped:
+            pin_cache.pop(swap_tensor.key, None)
+        dropped.clear()
     # The count restarts when the layer holds no pass, so that a layer whose
     # every pass is replayed keeps reusing the same few pinned buffers.
     if not passes:
@@ -563,11 +574,12 @@ def _ensure_hidden_resident(
                         continue
                     swap_tensor.prefetch_launch_h2d(offload_stream(swap_tensor.tensor.device), True)
     if swap_tensors is None:
-        # A zero-size storage here means the replay's input was parked and its
-        # pass was evicted (cap) before this replay: continuing would read the
-        # zero-size storage on the device. Never-registered layers always miss
-        # through this branch with live, full-size inputs.
-        if any(isinstance(t, torch.Tensor) and t.untyped_storage().nbytes() == 0 for t in tensors):
+        # A zero-size storage under a tensor that still has elements means the replay's
+        # input was parked and its pass was evicted (cap) before this replay: continuing
+        # would read the zero-size storage on the device. An input with no elements was
+        # never parked and must not be reported as evicted. Never-registered layers always
+        # miss through this branch with live, full-size inputs.
+        if any(isinstance(t, torch.Tensor) and t.numel() > 0 and t.untyped_storage().nbytes() == 0 for t in tensors):
             raise RuntimeError(
                 f"activation offload: replay input of chain {chain_id!r} layer {layer_idx} was evicted "
                 "before its backward replay; raise _MAX_INFLIGHT_PASSES."
@@ -707,8 +719,11 @@ class _RefillDiag:
     def forward_started(self) -> None:
         self.marks.setdefault("forward", time.perf_counter())
 
-    def gate(self, free: int, cached: int, affordable: bool) -> None:
-        self.free_min = free if self.free_min is None else min(self.free_min, free)
+    def gate(self, free: int | None, cached: int, affordable: bool) -> None:
+        # The cached branch reads no free memory, so a cached decision must not fold a
+        # missing reading into the minimum.
+        if free is not None:
+            self.free_min = free if self.free_min is None else min(self.free_min, free)
         self.cached_min = cached if self.cached_min is None else min(self.cached_min, cached)
         if affordable:
             self.prefetch += 1

@@ -83,18 +83,23 @@ def _aclrt_available() -> bool:
     return bool(_acl_lib)
 
 
-def _aclrt_memcpy_h2d_async(dst_tensor: torch.Tensor, src_tensor: torch.Tensor, stream_raw: int) -> bool:
+def _aclrt_memcpy_h2d_async(dst_tensor: torch.Tensor, src_tensor: torch.Tensor, h2d_stream) -> bool:
     """Enqueue the H2D copy on the given stream via the raw driver call.
 
     No dispatcher, so the version counter shared with the checkpoint's saved
     views is not bumped; asynchronous on the offload stream so a worker thread
     never issues a blocking device call while kernels run.
 
-    Returns False when ``libascendcl`` is unavailable (CUDA hosts); the caller
-    falls back to the dispatched storage-level ``copy_``, which also leaves
-    the version counter untouched.
+    Returns False when ``libascendcl`` is unavailable or the stream is not an
+    NPU stream (CUDA hosts); the caller falls back to the dispatched
+    storage-level ``copy_``, which also leaves the version counter untouched.
+    The stream handle is read here rather than at the call site, so a host
+    without the NPU stream attribute takes the fallback instead of raising.
     """
     if not _aclrt_available():
+        return False
+    stream_raw = getattr(h2d_stream, "npu_stream", None)
+    if stream_raw is None:
         return False
     import ctypes
 
@@ -177,19 +182,18 @@ class SwapTensor:
         with torch.no_grad():
             # if self.tensor_cpu.isnan().any():
             #     raise RuntimeError("d2h error")
-            # NOTE: the refill must not use tensor.copy_: it bumps the version
-            # counter, and the checkpoint's saved views share this storage and
-            # would fail their version check at the segment backward ("view has
-            # been modified inplace"). The storage-level copy avoids that too;
-            # the raw driver copy is used so the refill stays off the dispatcher
-            # and runs on the offload stream.
-            if self.is_slice_tensor or not _aclrt_memcpy_h2d_async(
-                self.tensor, self.tensor_cpu, h2d_stream.npu_stream
-            ):
-                # Slices cannot take the linear data_ptr memcpy (stride-safe
-                # dispatched copy instead, as in the prefetch path); hosts
-                # without libascendcl (CUDA) fall back to the storage-level
-                # dispatched copy, which also skips the version counter.
+            # NOTE: the refill must not use tensor.copy_ on a tensor that owns its
+            # whole storage: it bumps the version counter, and the checkpoint's
+            # saved views share this storage and would fail their version check at
+            # the segment backward ("view has been modified inplace"). The
+            # storage-level copy avoids that too; the raw driver copy is used so
+            # the refill stays off the dispatcher and runs on the offload stream.
+            if self.is_slice_tensor or not _aclrt_memcpy_h2d_async(self.tensor, self.tensor_cpu, h2d_stream):
+                # A slice cannot take the linear data_ptr memcpy and keeps the
+                # dispatched copy, version bump included: the activation offload
+                # never parks a slice, the legacy window can. Hosts without
+                # libascendcl (CUDA) fall back to the storage-level dispatched
+                # copy, which also skips the version counter.
                 if self.is_slice_tensor:
                     self.tensor.copy_(self.tensor_cpu, non_blocking=True)
                 else:
@@ -225,9 +229,7 @@ class SwapTensor:
                 # if self.tensor_cpu.isnan().any():
                 #     raise RuntimeError("d2h error")
                 h2dstream.wait_event(backward_event)
-                if self.is_slice_tensor or not _aclrt_memcpy_h2d_async(
-                    self.tensor, self.tensor_cpu, h2dstream.npu_stream
-                ):
+                if self.is_slice_tensor or not _aclrt_memcpy_h2d_async(self.tensor, self.tensor_cpu, h2dstream):
                     if self.is_slice_tensor:
                         self.tensor.copy_(self.tensor_cpu, non_blocking=True)
                     else:
