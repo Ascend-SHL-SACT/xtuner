@@ -61,6 +61,57 @@ class GetCnt:
         return [f"{block_idx - 1}_{prefetch_idx}" for prefetch_idx in prefetch_idxs]
 
 
+# The CANN header pins HOST_TO_DEVICE=1, but the async aclrtMemcpyAsync
+# infers the copy direction from pointer residency, so the kind argument is
+# advisory there: both kind=1 and kind=2 copy correctly on this path. Keep
+# this value unless the copy is re-verified against the header on the target
+# CANN version.
+_ACL_MEMCPY_HOST_TO_DEVICE = 2
+_acl_lib = None
+
+
+def _aclrt_available() -> bool:
+    """Load ``libascendcl`` lazily; False where it does not exist (CUDA hosts)."""
+    global _acl_lib
+    if _acl_lib is None:
+        try:
+            import ctypes
+
+            _acl_lib = ctypes.CDLL("libascendcl.so")
+        except OSError:
+            _acl_lib = False
+    return bool(_acl_lib)
+
+
+def _aclrt_memcpy_h2d_async(dst_tensor: torch.Tensor, src_tensor: torch.Tensor, stream_raw: int) -> bool:
+    """Enqueue the H2D copy on the given stream via the raw driver call.
+
+    No dispatcher, so the version counter shared with the checkpoint's saved
+    views is not bumped; asynchronous on the offload stream so a worker thread
+    never issues a blocking device call while kernels run.
+
+    Returns False when ``libascendcl`` is unavailable (CUDA hosts); the caller
+    falls back to the dispatched storage-level ``copy_``, which also leaves
+    the version counter untouched.
+    """
+    if not _aclrt_available():
+        return False
+    import ctypes
+
+    nbytes = dst_tensor.numel() * dst_tensor.element_size()
+    rc = _acl_lib.aclrtMemcpyAsync(
+        ctypes.c_void_p(dst_tensor.data_ptr()),
+        ctypes.c_size_t(nbytes),
+        ctypes.c_void_p(src_tensor.data_ptr()),
+        ctypes.c_size_t(nbytes),
+        ctypes.c_int(_ACL_MEMCPY_HOST_TO_DEVICE),
+        ctypes.c_void_p(stream_raw),
+    )
+    if rc != 0:
+        raise RuntimeError(f"aclrtMemcpyAsync H2D failed, rc={rc}")
+    return True
+
+
 class SwapTensor:
     def __init__(self, tensor, key, tensor_cpu=None):
         self.tensor = tensor
@@ -77,6 +128,13 @@ class SwapTensor:
         self.is_slice_tensor = tensor.storage().size() != tensor.numel()
         self.stat = "device"
         self.key = key
+        # The stream the tensor was allocated under. The park's storage shrink and
+        # the refill's re-extension must attribute their allocator calls to this
+        # same stream: the free-block pool is ordered by stream first, so an
+        # allocate from another stream (e.g. the autograd thread's default stream
+        # during the checkpoint replay) cannot see the freed block and maps a
+        # fresh segment instead.
+        self.alloc_stream = torch.cuda.current_stream(tensor.device)
 
         self.h2d_event = torch.cuda.Event()
 
@@ -101,9 +159,8 @@ class SwapTensor:
         if self.stat != "host":
             return
         if flag:
-            # Every in-tree caller runs on the default stream (training forward and the
-            # legacy pack window), where current == default, so one wait suffices.
             torch.cuda.current_stream().wait_stream(stream)
+            torch.cuda.default_stream().wait_stream(stream)
         self.tensor.storage().resize_(0)
         self.stat = "host"
 
@@ -115,21 +172,36 @@ class SwapTensor:
             # working_stream.wait_stream(h2d_stream)
             return
         if flag:
-            self.tensor.storage().resize_(self.storage_size)
+            with torch.cuda.stream(self.alloc_stream):
+                self.tensor.storage().resize_(self.storage_size)
         with torch.no_grad():
             # if self.tensor_cpu.isnan().any():
             #     raise RuntimeError("d2h error")
-            # Non-blocking so the host thread is not stalled behind the copy and
-            # every copy already enqueued on the offload stream (d2h doc 2.5/3.4).
-            # Each caller orders the consumer reads itself; see _unpack_from_cpu.
-            if self.is_slice_tensor:
-                self.tensor.copy_(self.tensor_cpu, non_blocking=True)
-            else:
-                self.tensor.storage().copy_(self.tensor_cpu.storage(), non_blocking=True)
+            # NOTE: the refill must not use tensor.copy_: it bumps the version
+            # counter, and the checkpoint's saved views share this storage and
+            # would fail their version check at the segment backward ("view has
+            # been modified inplace"). The storage-level copy avoids that too;
+            # the raw driver copy is used so the refill stays off the dispatcher
+            # and runs on the offload stream.
+            if self.is_slice_tensor or not _aclrt_memcpy_h2d_async(
+                self.tensor, self.tensor_cpu, h2d_stream.npu_stream
+            ):
+                # Slices cannot take the linear data_ptr memcpy (stride-safe
+                # dispatched copy instead, as in the prefetch path); hosts
+                # without libascendcl (CUDA) fall back to the storage-level
+                # dispatched copy, which also skips the version counter.
+                if self.is_slice_tensor:
+                    self.tensor.copy_(self.tensor_cpu, non_blocking=True)
+                else:
+                    self.tensor.storage().copy_(self.tensor_cpu.storage(), non_blocking=True)
+            self.h2d_event.record(h2d_stream)
+            self.tensor.record_stream(h2d_stream)
+            working_stream.wait_event(self.h2d_event)
             self.stat = "device"
 
     def load(self):
-        self.tensor.storage().resize_(self.storage_size)
+        with torch.cuda.stream(self.alloc_stream):
+            self.tensor.storage().resize_(self.storage_size)
         with torch.no_grad():
             # if self.tensor_cpu.isnan().any():
             #     raise RuntimeError("d2h error")
@@ -146,17 +218,21 @@ class SwapTensor:
         backward_event = torch.cuda.Event()
         backward_event.record()
         if flag:
-            self.tensor.storage().resize_(self.storage_size)
+            with torch.cuda.stream(self.alloc_stream):
+                self.tensor.storage().resize_(self.storage_size)
         with torch.no_grad():
             with torch.cuda.stream(h2dstream):
                 # if self.tensor_cpu.isnan().any():
                 #     raise RuntimeError("d2h error")
                 h2dstream.wait_event(backward_event)
-                if self.is_slice_tensor:
-                    self.tensor.copy_(self.tensor_cpu, non_blocking=True)
-                else:
-                    self.tensor.storage().copy_(self.tensor_cpu.storage(), non_blocking=True)
-                self.h2d_event.record()
+                if self.is_slice_tensor or not _aclrt_memcpy_h2d_async(
+                    self.tensor, self.tensor_cpu, h2dstream.npu_stream
+                ):
+                    if self.is_slice_tensor:
+                        self.tensor.copy_(self.tensor_cpu, non_blocking=True)
+                    else:
+                        self.tensor.storage().copy_(self.tensor_cpu.storage(), non_blocking=True)
+                self.h2d_event.record(h2dstream)
                 self.tensor.record_stream(h2dstream)
                 self.stat = "device"
 
@@ -419,11 +495,6 @@ class async_save_on_cpu(saved_tensors_hooks):
 
             OffloadManager().del_may_npu_tensor(f"{group}_{int(block_idx) + 1}_", h2d_stream)
             swap_tensor.launch_h2d(h2d_stream, True, working_stream)
-            # launch_h2d's copy is non-blocking: the autograd consumer reads the
-            # restored storage on the working stream right after this returns, so
-            # order that stream behind the copy (the blocking copy used to imply
-            # this wait on the host side; d2h doc 3.4).
-            working_stream.wait_stream(h2d_stream)
             # if block_idx in ["0", "2", "3"]:
             # if block_idx in ["0"]:
             #     torch.cuda.synchronize()

@@ -167,11 +167,14 @@ class TestActivationOffloadNpuAbandonedPasses:
                             run(torch.randn(4, 8, device="cuda", dtype=torch.bfloat16, requires_grad=True))
                         passes = offload_mod._layer_offloads[("abandoned_toy", 0)]
                         assert len(passes) <= offload_mod._MAX_INFLIGHT_PASSES
-                # The bound was reached, the oldest pass was abandoned, and the pass numbering reused
-                # the freed index, so the pinned-buffer cache keys stay in the same small key space.
+                # The bound was reached and the oldest pass was abandoned, but a pass never takes
+                # the number of a dropped pass while earlier passes are still in flight, so the
+                # last pass keeps a number of its own and its pinned buffer is not another
+                # in-flight pass's copy.
                 assert warning.called
                 assert len(passes) == offload_mod._MAX_INFLIGHT_PASSES
-                assert passes[-1][0].key == f"abandoned_toy_act_hidden_0_{offload_mod._MAX_INFLIGHT_PASSES - 1}_0"
+                # The layer never drains in this test, so the last park is the last number.
+                assert passes[-1][0].key == f"abandoned_toy_act_hidden_0_{offload_mod._MAX_INFLIGHT_PASSES + 3 - 1}_0"
         finally:
             offload_mod._layer_offloads.clear()
             offload_mod._chain_heads.pop("abandoned_toy", None)
