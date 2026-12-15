@@ -3,7 +3,9 @@
 from unittest import mock
 
 import pytest
+import torch
 
+from xtuner.v1.utils import activation_offload as offload_mod
 from xtuner.v1.utils.activation_offload import OffloadItem, OffloadManager, SingletonMeta
 
 
@@ -49,3 +51,21 @@ class TestOffloadManager:
             manager.clear_step()
         sync_mock.assert_called_once_with()
         assert not manager.items
+
+
+class TestAclrtMemcpyFallback:
+    """The raw H2D copy hands back to the dispatched copy when libascendcl is unavailable, and a
+    failed driver call surfaces the driver's own recent-error message (the NPU stream handle is
+    resolved by the caller before this function runs)."""
+
+    def test_a_host_without_libascendcl_falls_back(self, monkeypatch):
+        monkeypatch.setattr(offload_mod, "_acl_lib", False)
+        assert offload_mod._aclrt_memcpy_h2d_async(torch.zeros(4), torch.ones(4), 0) is False
+
+    def test_a_failed_driver_call_raises_with_the_driver_error(self, monkeypatch):
+        lib = mock.MagicMock()
+        lib.aclrtMemcpyAsync.return_value = 7
+        lib.aclGetRecentErrMsg.return_value = b"driver says no"
+        monkeypatch.setattr(offload_mod, "_acl_lib", lib)
+        with pytest.raises(RuntimeError, match="driver says no"):
+            offload_mod._aclrt_memcpy_h2d_async(torch.zeros(4), torch.ones(4), 12345)
