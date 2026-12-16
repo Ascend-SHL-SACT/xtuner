@@ -168,7 +168,9 @@ class TestQwen35VLMoEAsyncTrain2Step(unittest.TestCase):
             "steps": step_metrics,
             "produce_calls": self.produce_calls,
         }
-        print("qwen35 vl moe async train 2-step diagnostics:\n" + json.dumps(diagnostics, ensure_ascii=False, indent=2))
+        print(
+            "qwen35 vl moe async train 2-step diagnostics:\n" + json.dumps(diagnostics, ensure_ascii=False, indent=2)
+        )
 
     def build_config(self, work_dir: Path) -> RLColocateTrainerConfig:
         resources = AcceleratorResourcesConfig(
@@ -326,8 +328,8 @@ class TestQwen35VLMoEAsyncTrain2Step(unittest.TestCase):
     def _record_produce_batch(self, trainer) -> None:
         original_produce_batch = trainer.agent_loop_manager.produce_batch
 
-        async def produce_batch_wrapper(batch_size: int, train_step: int, *, model_step: int):
-            result = await original_produce_batch(batch_size, train_step, model_step=model_step)
+        async def produce_batch_wrapper(batch_size: int, train_step: int, *, model_step: int, **kwargs):
+            result = await original_produce_batch(batch_size, train_step, model_step=model_step, **kwargs)
             self.produce_calls.append(
                 {
                     "batch_size": batch_size,
@@ -423,9 +425,7 @@ class TestQwen35VLMoEAsyncTrain2Step(unittest.TestCase):
         self.assertEqual([call["model_step"] for call in self.produce_calls], [0, 1])
 
     def _assert_ep_gather_skipped(self, trainer) -> None:
-        gather_counts = ray.get(
-            [worker.get_ep_gather_count.remote() for worker in trainer.train_controller.workers]
-        )
+        gather_counts = ray.get([worker.get_ep_gather_count.remote() for worker in trainer.train_controller.workers])
         self.assertEqual(
             sum(gather_counts),
             0,
@@ -469,7 +469,9 @@ class TestQwen35VLMoEAsyncTrain2Step(unittest.TestCase):
                 response_lens.append(int(row["response_len"]))
                 finish_reasons.append(row.get("finish_reason"))
 
-        self.assertGreater(max(response_lens), min(response_lens), "expected response length diversity across rollout artifacts")
+        self.assertGreater(
+            max(response_lens), min(response_lens), "expected response length diversity across rollout artifacts"
+        )
         self.assertIn("stop", finish_reasons, "expected at least one rollout sample to stop before max_tokens")
 
     def _load_trajectory_objects(self, path: Path) -> list[dict[str, Any]]:

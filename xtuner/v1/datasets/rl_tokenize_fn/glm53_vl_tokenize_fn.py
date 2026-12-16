@@ -2,12 +2,14 @@
 """GLM53 RL prompts reuse the SFT processor's expanded training inputs."""
 
 import copy
+from contextvars import ContextVar
 from typing import Any, cast
 
 import torch
 from PIL import UnidentifiedImageError
 
 from transformers import PreTrainedTokenizerBase
+from xtuner.v1.data_proto.messages.glm53_chat import _tokenize_with_loss_mask
 from xtuner.v1.data_proto.rl_data import MultimodalInfo, RolloutState
 from xtuner.v1.datasets.data_item import CacheItem, Glm53VLDataItem
 from xtuner.v1.datasets.mllm_tokenize_fn.base_mllm_tokenize_fn import get_image_path
@@ -18,6 +20,11 @@ from xtuner.v1.datasets.mllm_tokenize_fn.glm53_vl_tokenize_fn import (
 from xtuner.v1.datasets.mllm_tokenize_fn.image_data_uri import is_data_uri
 
 from .failed_image import failed_image_rollout
+
+
+_CAPTURED_RAW_PROMPT: ContextVar[list[tuple[str, list[bool], list[tuple[int, int]]]] | None] = ContextVar(
+    "_CAPTURED_RAW_PROMPT", default=None
+)
 
 
 class RLGlm53VLTokenizeFunction(Glm53VLTokenizeFunction):
@@ -37,6 +44,15 @@ class RLGlm53VLTokenizeFunction(Glm53VLTokenizeFunction):
         self.data_judger_mapping = data_judger_mapping
         super().__init__(*args, **kwargs)
 
+    def _render_base(
+        self, data_item: dict, literal_spans: list[tuple[int, int]] | None = None
+    ) -> tuple[str, list[bool]]:
+        text, loss_mask = super()._render_base(data_item, literal_spans)
+        captured = _CAPTURED_RAW_PROMPT.get()
+        if captured is not None:
+            captured.append((text, list(loss_mask), list(literal_spans) if literal_spans is not None else []))
+        return text, loss_mask
+
     def __call__(self, item: dict, media_root: str = "", **kwargs: Any) -> RolloutState | CacheItem:
         # 1. 兼容 messages 列表和带 tools 的 prompt 字典；深拷贝后补 system，避免改动原始样本。
         prompt = copy.deepcopy(item["prompt"])
@@ -46,9 +62,11 @@ class RLGlm53VLTokenizeFunction(Glm53VLTokenizeFunction):
             messages.insert(0, {"role": "system", "content": self.system_message})
         sft_item = {"messages": messages, "tools": tools}
         # 2. 复用 SFT 父类：runtime 生成展开后的训练 token 和媒体字段，cache 只计算长度等元信息。
+        captured_raw_prompt: list[tuple[str, list[bool], list[tuple[int, int]]]] = []
+        capture_token = _CAPTURED_RAW_PROMPT.set(captured_raw_prompt)
         try:
             data = super().__call__(sft_item, media_root=media_root)
-        except (FileNotFoundError, UnidentifiedImageError) as error:
+        except (FileNotFoundError, UnidentifiedImageError, ValueError) as error:
             if self.state != "runtime":
                 raise
             return failed_image_rollout(
@@ -59,6 +77,8 @@ class RLGlm53VLTokenizeFunction(Glm53VLTokenizeFunction):
                 media_root=media_root,
                 data_judger_mapping=self.data_judger_mapping,
             )
+        finally:
+            _CAPTURED_RAW_PROMPT.reset(capture_token)
         num_tokens = data["num_tokens"]
         too_long = self.max_length is not None and num_tokens > self.max_length
         # 3. 与 Qwen3VL 一样，缓存阶段只返回长度等元信息，避免序列化完整 RolloutState。
@@ -72,10 +92,13 @@ class RLGlm53VLTokenizeFunction(Glm53VLTokenizeFunction):
             raise ValueError(f"GLM53 RL prompt length {num_tokens} exceeds max_length={self.max_length}")
         data = cast(Glm53VLDataItem, data)
         # 4. rollout 使用未展开的媒体占位符，训练使用 HF 展开后的 token，两套 prompt 不能互换。
-        # 目的与 Qwen3VL 相同：后者压缩连续图像 token 得到 rollout prompt；这里由 GLM renderer
-        # 重渲染原始占位符文本再编码，避免自行逆向压缩 GLM 的媒体展开格式。
-        raw_prompt, _ = self._render_base(sft_item)
-        prompt_ids = self.tokenizer.encode(raw_prompt, add_special_tokens=False)
+        # 复用父类 _render_base 在第 2 步已渲染好的原始占位符文本，避免重复渲染。
+        assert captured_raw_prompt
+        raw_prompt, raw_loss_mask, raw_literal_spans = captured_raw_prompt[-1]
+        if not self._image_path and not self._video_path:
+            prompt_ids = list(data["input_ids"])
+        else:
+            prompt_ids, _ = _tokenize_with_loss_mask(self.tokenizer, raw_prompt, raw_loss_mask, raw_literal_spans)
         extra = copy.deepcopy(item.get("extra_info", {}))
         extra.update(raw_prompt=raw_prompt, train_prompt_ids=data["input_ids"])
         # 5. 父类 __call__ 的媒体收集阶段已记录路径；补齐相对路径供 rollout 加载，图片 data URI 保持原样。

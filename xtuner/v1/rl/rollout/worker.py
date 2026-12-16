@@ -16,11 +16,11 @@ import ray
 import requests  # type: ignore[import-untyped]
 from cyclopts import Group, Parameter
 from packaging.version import Version
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 from typing_extensions import Annotated
 
-from transformers import AutoTokenizer
+from transformers import AutoTokenizer, PretrainedConfig
 from xtuner.v1.data_proto.rl_data import (
     RolloutState,
     SampleParams,
@@ -46,6 +46,7 @@ from .constants import ROLLOUT_HTTP_MAX_CONNECTIONS, ROLLOUT_RAY_GENERATE_MAX_CO
 from .cross_weight_update_rollout import CrossWeightUpdateRolloutConfig
 from .health_manager import ROLLOUT_RAY_GET_TIMEOUT
 from .rollout_topology import RolloutTopology, ServerLaunchSpec
+from .session_routing import DEFAULT_SESSION_HTTP_MAX_BODY_BYTES
 from .session_server import SessionServerActor
 from .utils import PartialRolloutHandler, merge_incremental_routed_experts, routed_expert_row_count
 
@@ -56,6 +57,11 @@ if TYPE_CHECKING:
 
 infer_group = Group("inference", help="Inference worker configuration.")
 ROLLOUT_CONCURRENCY_GROUP_GENERATE = "generate"
+ROLLOUT_CONCURRENCY_GROUP_SESSION_SETTLE = "session_settle"
+ROLLOUT_CONTROLLER_CONCURRENCY_GROUPS = {
+    ROLLOUT_CONCURRENCY_GROUP_GENERATE: ROLLOUT_RAY_GENERATE_MAX_CONCURRENCY,
+    ROLLOUT_CONCURRENCY_GROUP_SESSION_SETTLE: ROLLOUT_RAY_GENERATE_MAX_CONCURRENCY,
+}
 
 
 @dataclass(frozen=True)
@@ -85,6 +91,9 @@ def get_rollout_worker_base_cls(config: "RolloutConfig") -> type["RolloutWorker"
             f"Rollout backend is not supported: {config.rollout_backend}. "
             "Please set XTUNER_USE_LMDEPLOY or XTUNER_USE_VLLM or XTUNER_USE_SGLANG environment variable."
         )
+
+
+PositiveBytes = Annotated[int, Field(strict=True, gt=0)]
 
 
 class RolloutConfig(BaseModel):
@@ -130,6 +139,8 @@ class RolloutConfig(BaseModel):
         rollout_timeout (float): Timeout duration in seconds for rollout requests. Defaults to 1200.0.
         session_server_timeout (float): Timeout duration in seconds for SessionServer requests forwarded to rollout
             workers. Defaults to 1200.0.
+        session_http_max_body_bytes (int): Maximum inference request body size in bytes for SessionServer
+            and the affinity router. Defaults to 16 MiB.
         context_length (int): Context length for the rollout worker.
         launch_server_method (Literal["ray", "multiprocessing"]): Server launch method. Defaults to "ray".
         system_prompt (Optional[str]): System prompt to guide generation behavior. Defaults to None.
@@ -341,6 +352,10 @@ class RolloutConfig(BaseModel):
             help="Timeout duration (in seconds) for SessionServer requests forwarded to rollout workers.",
         ),
     ] = 1200.0
+    session_http_max_body_bytes: Annotated[
+        PositiveBytes,
+        Parameter(group=infer_group, help="Maximum request body size in bytes for the rollout session HTTP servers."),
+    ] = DEFAULT_SESSION_HTTP_MAX_BODY_BYTES
     cross_weight_update_rollout: Annotated[
         CrossWeightUpdateRolloutConfig | None,
         Parameter(
@@ -491,14 +506,14 @@ class RolloutConfig(BaseModel):
             group=infer_group,
             help="Routed API proxy base URL used to validate proxy chat completions after registration.",
         ),
-    ] = "http://s-20260104203038-22bhb.ailab-evalservice.pjh-service.org.cn"
+    ] = ""
     routed_proxy_admin_url: Annotated[
         str,
         Parameter(
             group=infer_group,
             help="Routed API proxy admin base URL used for model registration and deletion.",
         ),
-    ] = "http://s-20260104203038-22bhb-decode.ailab-evalservice.svc:4000"
+    ] = ""
 
     @property
     def rollout_backend(self) -> str:
@@ -595,9 +610,7 @@ class RolloutConfig(BaseModel):
             actor_options["runtime_env"] = {"env_vars": trace_env_vars}
         return (
             ray.remote(
-                concurrency_groups={
-                    ROLLOUT_CONCURRENCY_GROUP_GENERATE: ROLLOUT_RAY_GENERATE_MAX_CONCURRENCY,
-                },
+                concurrency_groups=ROLLOUT_CONTROLLER_CONCURRENCY_GROUPS,
             )(RolloutController)
             .options(**actor_options)
             .remote(self, placement_group)
@@ -827,6 +840,17 @@ class RolloutWorker(SingleAcceleratorWorker):
         if not self.server_launch_spec.accepts_rollout_requests or self.session_server_actor is not None:
             return
 
+        try:
+            img_tid = PretrainedConfig.get_config_dict(str(self.config.model_path))[0].get("image_token_id")
+        except OSError:
+            img_tid = None
+
+        from xtuner.v1.rl.trace import get_trace_env_vars
+
+        options = {}
+        trace_env = get_trace_env_vars()
+        if trace_env:
+            options["runtime_env"] = {"env_vars": trace_env}
         current_pg = ray.util.get_current_placement_group()
         scheduling_strategy = PlacementGroupSchedulingStrategy(
             placement_group=current_pg,
@@ -838,6 +862,7 @@ class RolloutWorker(SingleAcceleratorWorker):
             .options(
                 scheduling_strategy=scheduling_strategy,
                 num_cpus=0,
+                **options,
             )
             .remote(
                 worker_base_url=self.server_url,
@@ -845,9 +870,26 @@ class RolloutWorker(SingleAcceleratorWorker):
                 host=self.host,
                 port=self.session_server_port,
                 request_timeout=self.config.session_server_timeout,
+                client_max_size=self.config.session_http_max_body_bytes,
                 enable_return_routed_experts=self.enable_return_routed_experts,
                 supports_routed_experts_start_len=self.supports_routed_experts_start_len,
                 cross_weight_update_rollout=self.config.cross_weight_update_rollout,
+                # PyTorch offload drains the engine. A single entrypoint or affinity keeps a pending SID pinned.
+                defer_forward_timeouts=(
+                    self.config.cross_weight_update_rollout is not None
+                    and self.config.health_check_failure_threshold == 0
+                    and self.config.rollout_backend == "lmdeploy"
+                    and self.config.extra_rollout_config.get("lmdeploy_backend", "pytorch") == "pytorch"
+                    and (
+                        len(self.server_launch_spec.placement_group_bundle_idxs) == self.world_size
+                        or (self.config.enable_proxy and self.config.session_affinity)
+                    )
+                ),
+                observation_dir=str(self.config.worker_log_dir / "observability")
+                if self.config.cross_weight_update_rollout is not None
+                else None,
+                run_id=self.config.model_name,
+                multimodal_trace_image_token_id=img_tid if type(img_tid) is int and img_tid >= 0 else None,
             )
         )
         self.session_server_url = ray.get(

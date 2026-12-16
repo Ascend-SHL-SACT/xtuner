@@ -27,7 +27,7 @@ from xtuner.v1.rl.distillation import TrainTeacherManager, TrainTeacherTimings
 from xtuner.v1.rl.loss import BaseRLLossConfig, BaseRLLossContext, kl_penalty
 from xtuner.v1.rl.model_utils import build_frozen_model
 from xtuner.v1.rl.weight_update import WeightUpdater
-from xtuner.v1.utils import get_device, get_torch_device_module
+from xtuner.v1.utils import get_device, get_device_memory_stats, get_torch_device_module
 from xtuner.v1.utils.fsdp import release_deferred_fsdp_all_gathers
 
 from ..rollout_is import merge_rollout_is_metrics
@@ -56,7 +56,8 @@ class ActorSnapshot:
 
     Args:
         shifted_labels (torch.Tensor): Labels after rollout importance sampling.
-        old_logprobs (torch.Tensor): Frozen old-policy log probabilities.
+        old_logprobs (torch.Tensor | None): Frozen old-policy log probabilities,
+            or ``None`` when the old-policy forward pass is skipped.
         is_weights (torch.Tensor | None): Rollout importance-sampling weights.
         ref_logprobs (torch.Tensor | None): Reference log probabilities.
         teacher_logprobs (torch.Tensor | None): Train-teacher log probabilities.
@@ -64,7 +65,7 @@ class ActorSnapshot:
     """
 
     shifted_labels: torch.Tensor
-    old_logprobs: torch.Tensor
+    old_logprobs: torch.Tensor | None
     is_weights: torch.Tensor | None
     ref_logprobs: torch.Tensor | None
     teacher_logprobs: torch.Tensor | None
@@ -147,6 +148,15 @@ class ActorWorker(RoleWorker):
 
         self._init_sft(worker_cfg)
         self.loss_cfg: BaseRLLossConfig | None = worker_cfg.loss_cfg
+        if (
+            self.rank == 0
+            and worker_cfg.loss_cfg.skip_unused_old_logprobs
+            and worker_cfg.loss_cfg.requires_old_logprobs
+        ):
+            self.logger.warning(
+                f"skip_unused_old_logprobs=True is ignored because {type(worker_cfg.loss_cfg).__name__} "
+                "requires old_logprobs under the current loss settings."
+            )
 
     def teacher_loss_keys(self) -> list[str]:
         """Return loss fields required from configured teachers.
@@ -181,7 +191,11 @@ class ActorWorker(RoleWorker):
             "train_metrics": [],
             "sft_train_metrics": {},
         }
-        snapshots_by_pack = self._collect_old_policy_snapshots(batch, worker_log_item)
+        snapshots_by_pack: dict[tuple[int, ...], ActorSnapshot] = (
+            self._collect_old_policy_snapshots(batch, worker_log_item)
+            if self.loss_cfg is None or self.loss_cfg.requires_old_logprobs
+            else {}
+        )
         if os.environ.get("ONLY_CALC_MISMATCH_RATIO", "0") == "1":
             # This early-return path skips the MTP forward. FSDP may have
             # prefetched the MTP module already, leaving its all-gather result
@@ -276,6 +290,7 @@ class ActorWorker(RoleWorker):
             seq_ctx,
             model_cfg=self.config.model_cfg,
             pack_max_length=self.config.pack_max_length,
+            sp_mesh=self.sp_mesh,
         )
 
     def _forward_ref_logprobs(self, seq_ctx: SequenceContext, shifted_labels: torch.Tensor) -> torch.Tensor:
@@ -380,6 +395,7 @@ class ActorWorker(RoleWorker):
                 ctx.bind_actor_snapshot(snapshot)
                 ref_logprobs = self._forward_ref_logprobs(seq_ctx, ctx.loss_kwargs.shifted_labels)
                 mask = ctx.loss_kwargs.shifted_labels != self.config.loss_cfg.ignore_idx
+                assert snapshot.old_logprobs is not None
                 kl_div = kl_penalty(
                     snapshot.old_logprobs.to(self.device),
                     ref_logprobs,
@@ -413,27 +429,36 @@ class ActorWorker(RoleWorker):
         DEVICE_MODULE.empty_cache()
 
         pack_indices = [pack for step in batch.plan.steps for pack in step]
-        seq_ctx_list: list[SequenceContext] = []
-        loss_ctx_list: list[BaseRLLossContext] = []
+        loss_ctx_by_pack: dict[tuple[int, ...], BaseRLLossContext] = {}
         try:
-            for full_pack in iter_cpu_packs(batch, pack_indices, self._resolve_refs):
-                data = full_pack.full_data
-                seq_ctx = self._to_device_seq(data["seq_ctx"])
-                ctx = self.loss_cfg.build(data, sp_mesh=self.sp_mesh, device=self.device)
-                assert ctx is not None
-                ctx.bind_actor_snapshot(snapshots_by_pack[full_pack.indices])
-                seq_ctx_list.append(seq_ctx)
-                loss_ctx_list.append(ctx)
+            with torch.no_grad():
 
-            # Keep the teacher's whole-batch interface: no per-pack on/offload.
-            timings = self._train_teacher_manager.compute_teacher_outputs(seq_ctx_list, loss_ctx_list)
-            for pack, ctx in zip(pack_indices, loss_ctx_list):
+                def _build_loss_ctx(full_pack: FullPack) -> BaseRLLossContext:
+                    ctx = self.loss_cfg.build(full_pack.full_data, sp_mesh=self.sp_mesh, device=self.device)
+                    assert ctx is not None
+                    if snapshots_by_pack:
+                        ctx.bind_actor_snapshot(snapshots_by_pack[full_pack.indices])
+                    return ctx
+
+                timings = self._train_teacher_manager.compute_teacher_outputs_for_batch(
+                    batch=batch,
+                    pack_indices=pack_indices,
+                    loss_ctx_by_pack=loss_ctx_by_pack,
+                    build_loss_ctx=_build_loss_ctx,
+                    sp_mesh=self.sp_mesh,
+                    pack_max_length=self.config.pack_max_length,
+                )
+
+            # The grouped Teacher packs are temporary.  Persist their outputs
+            # in the original pack's loss context/snapshot so a later
+            # iter_cpu_packs() can rebuild a fresh FullPack and bind the same
+            # train-Teacher tensors by stable pack id.
+            for pack, ctx in loss_ctx_by_pack.items():
                 snapshots_by_pack[pack] = self._capture_snapshot(ctx)
         finally:
             # Drop temporary device contexts before restoring the actor engine.
-            seq_ctx_list.clear()
-            loss_ctx_list.clear()
-            del seq_ctx, ctx
+            loss_ctx_by_pack.clear()
+            DEVICE_MODULE.empty_cache()
 
         # Restore only on success; failures propagate and terminate the round.
         self.onload_model()
@@ -504,7 +529,8 @@ class ActorWorker(RoleWorker):
                 )
                 for cfg in self.mtp_cfgs
             ]
-            main_ctx.bind_actor_snapshot(snapshots_by_pack[pack.indices])
+            if snapshots_by_pack:
+                main_ctx.bind_actor_snapshot(snapshots_by_pack[pack.indices])
             loss_ctx: dict[str, Any] = {"lm": main_ctx}
             if self.mtp_cfgs:
                 loss_ctx["mtp"] = mtp_ctxs
@@ -614,9 +640,6 @@ class ActorWorker(RoleWorker):
         log_items.append(f"total_loss: {train_step_info['total_loss']:.8f}")
         loss_log_str = ", ".join(log_items)
 
-        max_memory = DEVICE_MODULE.max_memory_allocated()
-        reserved_memory = DEVICE_MODULE.max_memory_reserved()
-
         self.logger.info(
             f"Rank{self.rank} Step {self._rollout_step}: data_time: {data_time:.4f} time: {step_time:.4f} "
             f"text_tokens: {local_step_consumed_tokens} "
@@ -625,8 +648,7 @@ class ActorWorker(RoleWorker):
             f"efficient_attn_ratio: {train_step_info['efficient_attn_ratio']:.4f} "
             f"{loss_log_str} "
             f"grad_norm: {grad_norm:.8f} "
-            f"max_memory: {max_memory / (1024**3):.2f} GB "
-            f"reserved_memory: {reserved_memory / (1024**3):.2f} GB "
+            f"{get_device_memory_stats(peak=True, unit='GB', as_str=True)} "
             f"tgs: {tgs:.4f}"
         )
 

@@ -40,6 +40,8 @@
 
 ## 📖  介绍
 
+[开发沙盒任务](xtuner/v1/rl/agent_loop/trial_agent_loop/README.md#开发一个沙盒任务)：声明具名资源与阶段引用；执行顺序由任务动态决定时使用自定义 Trial。
+
 XTuner V1 是一个专为超大规模 MoE 模型打造的新一代大模型训练引擎。与传统 3D 并行训练架构相比，XTuner V1 针对当前学术界主流的 MoE 训练场景进行了深度优化。
 
 
@@ -95,7 +97,7 @@ XTuner V1 致力于持续提升超大规模 MoE 模型的预训练、指令微�
 
 - ✅ **多模态预训练** - 全面支持视觉语言模型训练
 - ✅ **多模态监督微调** - 针对指令跟随优化
-- ✅ [GRPO](https://arxiv.org/pdf/2402.03300) - Group Relative Policy Optimization
+- ✅ [GRPO](https://arxiv.org/pdf/2402.03300) - Group Relative Policy Optimization ([按 token 或 Trial 归约](docs/zh_cn/rl/advanced_tutorial/loss.md#grpolossconfig))
 
 **即将推出**
 

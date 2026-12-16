@@ -88,6 +88,7 @@ class _FakeRolloutController:
     def __init__(self):
         self.generate = _RemoteMethod(self._generate)
         self.pause_generation = _RemoteMethod()
+        self.abort_workers = _RemoteMethod()
         self.continue_generation = _RemoteMethod()
         self.assert_request_gates_healthy = _RemoteMethod()
         self.set_enable_partial_rollout = _SyncRemoteMethod()
@@ -185,6 +186,8 @@ class TestAgentLoopManagerCheckpoint(unittest.IsolatedAsyncioTestCase):
                 }
             ],
         )
+        if cross_weight_update_rollout is not None:
+            manager_cfg.tasks[0].agent_loop_config.requires_rollout_proxy = True
         return manager_cfg.build(
             rollout_controller=rollout_controller,
             tokenizer=hf_checkpoint,
@@ -289,6 +292,21 @@ class TestAgentLoopManagerCheckpoint(unittest.IsolatedAsyncioTestCase):
                             task.cancel()
                             await asyncio.gather(task, return_exceptions=True)
                         await current.close()
+
+    @unittest.skipUnless(QWEN3_4B_PATH, "QWEN3_4B_PATH is required for AgentLoopManager checkpoint tests")
+    async def test_resume_without_replay_buffer_skips_for_cross_weight_update_rollout(self):
+        logger = logging.getLogger(f"{__name__}.no_buffer_cwur")
+        kwargs = dict(cross_weight_update_rollout=CrossWeightUpdateRolloutConfig(), logger=logger)
+        checkpoint = Path(self.temp_dir.name) / "no_buffer_cwur"
+        await asyncio.wait_for(
+            self._build_manager(AsyncReplayBufferConfig(), **kwargs).save(checkpoint, model_step=1, no_save_replay_buffer=True),
+            timeout=5,
+        )
+        self.assertFalse((checkpoint / "replay_buffer.pth").exists())
+        restored = self._build_manager(AsyncReplayBufferConfig(), **kwargs)
+        with self.assertLogs(logger, level="INFO") as logs:
+            self.assertEqual(await asyncio.wait_for(restored.resume(checkpoint), timeout=5), 1)
+        self.assertIn("Skip replay buffer resume for checkpoint without replay buffer", "\n".join(logs.output))
 
     def _build_async_manager(self, *, rollout_controller=None):
         with patch("ray.get", side_effect=lambda ref, *_, **__: ref):

@@ -37,6 +37,7 @@ from xtuner.v1.rl.agent_loop_manager import (
     ProduceBatchStatus,
 )
 from xtuner.v1.rl.distillation import DistillationTrainerAdapter
+from xtuner.v1.rl.rollout.cross_weight_update_rollout import CrossWeightUpdateRolloutConfig
 from xtuner.v1.train.rl_trainer import RLDisaggregatedTrainer, _validate_sync_intervals
 
 
@@ -75,9 +76,6 @@ class _FakeManager:
 
     async def prepare_sync(self, checkpoint_due):
         self.calls.append(("prepare_sync", checkpoint_due))
-
-    async def close(self):
-        self.calls.append("close")
 
     async def pause_produce(self):
         self.calls.append("pause_produce")
@@ -187,6 +185,8 @@ class TestRLDisaggregatedTrainer(unittest.TestCase):
             weight_update=MagicMock(return_value="update"),
         )
         trainer.rollout_controller = SimpleNamespace(
+            abort_for_close=SimpleNamespace(remote=AsyncMock(return_value=None)),
+            shutdown=SimpleNamespace(remote=AsyncMock(return_value=None)),
             shutdown_inactive_workers=SimpleNamespace(
                 remote=MagicMock(return_value="rollout_inactive_workers_shutdown")
             ),
@@ -260,6 +260,31 @@ class TestRLDisaggregatedTrainer(unittest.TestCase):
         trainer._fit_debug_train.assert_awaited_once_with()
         trainer.train_controller.save.assert_called_once_with(str(trainer.exp_dir / "debug-train-dcp"), False)
 
+    def test_final_step_stops_background_producer_before_checkpoint(self):
+        """末步跳过 pause_produce 时，必须在存盘前 shutdown 生产者调度。"""
+        manager = _FakeManager([ProduceBatchResult(rollout_states=[[make_train_state()]])])
+        trainer = self._make_trainer(manager)
+        trainer._rollout_config = SimpleNamespace(
+            weight_update_host=None,
+            weight_update_port=30000,
+            cross_weight_update_rollout=CrossWeightUpdateRolloutConfig(
+                wait_timeout=3600, freeze_timeout=5, drain_timeout=3900
+            ),
+            skip_load_weights=False,
+        )
+        trainer._initialize_rollout = AsyncMock(return_value=0)
+        save_seen_shutdown: list[bool] = []
+
+        async def save(step: int) -> None:
+            # 存盘读取 sampler/replay_buffer 时后台 producer 必须已经停止调度。
+            save_seen_shutdown.append("shutdown" in manager.calls)
+
+        trainer._maybe_save_checkpoint = AsyncMock(side_effect=save)
+        trainer.fit()
+        self.assertEqual(save_seen_shutdown, [True])
+        self.assertNotIn("pause_produce", manager.calls)
+        self.assertNotIn(("continue_produce", 1), manager.calls)
+
     def test_fit_persists_checkpoint_for_completed_model_step(self):
         # 验证 checkpoint 以 fit 完成的 model_step 为准，并通过 async manager.save 落盘。
         train_sample = make_train_state()
@@ -290,6 +315,22 @@ class TestRLDisaggregatedTrainer(unittest.TestCase):
             self.assertEqual(json.load(f), {"cur_step": 1})
         self.assertIn(("continue_produce", 1), manager.calls)
         self.assertEqual(trainer._cur_step, 1)
+
+    def test_fit_does_not_publish_weights_after_rollout_offload_fails(self):
+        manager = _FakeManager([ProduceBatchResult(rollout_states=[[make_train_state()]])])
+        trainer = self._make_trainer(manager)
+        trainer.rollout_controller.offload.remote = MagicMock(side_effect=RuntimeError("rollout offload failed"))
+
+        with (
+            patch("xtuner.v1.train.rl_trainer.ray.get", side_effect=lambda obj, timeout=None: obj),
+            self.assertRaisesRegex(RuntimeError, "rollout offload failed"),
+        ):
+            trainer.fit()
+
+        trainer.rollout_controller.onload_weights.remote.assert_not_called()
+        trainer.train_controller.weight_update.assert_not_called()
+        self.assertNotIn(("continue_produce", 1), manager.calls)
+        self.assertEqual(trainer._cur_step, 0)
 
     def test_fit_retries_same_step_after_empty_expired_skip(self):
         # 验证空 expired batch 只同步上一版模型，不推进 train_step，并重试同一步。

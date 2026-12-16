@@ -7,7 +7,7 @@ import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from shutil import rmtree
-from typing import Any, List, cast
+from typing import TYPE_CHECKING, Any, List, cast
 
 import ray
 import torch
@@ -21,6 +21,7 @@ from xtuner.v1._writer import get_writer
 from xtuner.v1.data_proto.rl_data import MM_PIXEL_FIELDS, RolloutState, validate_train_group
 from xtuner.v1.patch import patch_default_save_plan
 from xtuner.v1.rl.advantage import BaseAdvantageConfig, GRPOAdvantageConfig
+from xtuner.v1.rl.agent_loop import SingleTurnAgentLoopConfig
 from xtuner.v1.rl.agent_loop_manager import (
     AgentLoopManager,
     AgentLoopManagerConfig,
@@ -31,10 +32,12 @@ from xtuner.v1.rl.agent_loop_manager import (
     ProduceBatchResult,
     ProduceBatchStatus,
 )
+from xtuner.v1.rl.agent_loop_manager.agent_loop_manager import TaskSpecConfig
 from xtuner.v1.rl.agent_loop_manager.produce_utils import default_should_continue_fn
 from xtuner.v1.rl.distillation import DistillationConfig, DistillationTrainerAdapter
 from xtuner.v1.rl.evaluator import EvaluatorConfig
 from xtuner.v1.rl.health_manager import RLHealthManager, _NoOpRLHealthManager
+from xtuner.v1.rl.observability import record_admission_decision
 from xtuner.v1.rl.replay_buffer import (
     AsyncReplayBufferConfig,
     SyncReplayBufferConfig,
@@ -42,7 +45,7 @@ from xtuner.v1.rl.replay_buffer import (
     _snapshot_nested_objectrefs,
 )
 from xtuner.v1.rl.rollout.controller import RolloutControllerProxy
-from xtuner.v1.rl.rollout.trace_store import release_and_discard_rollout_groups
+from xtuner.v1.rl.rollout.trace_store import get_store, release_and_discard_rollout_groups
 from xtuner.v1.rl.rollout.worker import RolloutConfig
 from xtuner.v1.rl.rollout.worker_registry import WorkerLifecycleState
 from xtuner.v1.rl.trace import TraceConfig, close_trace, configure_trace
@@ -58,6 +61,7 @@ from xtuner.v1.rl.utils import (
     set_cpu_resource_manager,
     sort_rollout_state_for_deterministic,
 )
+from xtuner.v1.rl.utils.async_utils import run_with_signals
 from xtuner.v1.train.trainer import LoadCheckpointConfig, XTunerMeta
 from xtuner.v1.utils import XTUNER_DETERMINISTIC, get_logger, is_hf_model_path, set_deterministic, timer
 from xtuner.v1.utils.device import get_device, get_torch_device_module
@@ -295,9 +299,30 @@ def _validate_sync_intervals(
             )
 
 
+def _iter_manager_tasks(manager_cfg) -> list[TaskSpecConfig]:
+    tasks = manager_cfg.tasks
+    return tasks if isinstance(tasks, list) else [tasks]
+
+
+def _task_partial_rollout(task) -> bool:
+    return bool(getattr(task.produce_strategy_config, "enable_partial_rollout", False))
+
+
+def _resolve_direct_partial_rollout_flag(manager_cfg) -> bool:
+    flags = {
+        _task_partial_rollout(task)
+        for task in _iter_manager_tasks(manager_cfg)
+        if not task.agent_loop_config.requires_rollout_proxy
+    }
+    if len(flags) > 1:
+        raise ValueError("Direct tasks cannot mix enable_partial_rollout=True and False")
+    return next(iter(flags), False)
+
+
 def _validate_cross_weight_update_rollout_config(cfg: "BaseRLTrainerConfig") -> None:
     """Validate the cross-trainer half of the cross-weight-update rollout
     contract."""
+    _resolve_direct_partial_rollout_flag(cfg.agent_loop_manager_cfg)
     settings = cfg.rollout_config.cross_weight_update_rollout
     if settings is None:
         return
@@ -315,12 +340,25 @@ def _validate_cross_weight_update_rollout_config(cfg: "BaseRLTrainerConfig") -> 
             raise ValueError("Choose explicit checkpoint_path or auto_resume, not both")
         if not load.load_optimizer_states or not load.load_optimizer_args:
             raise ValueError("Cross-weight-update rollout cold resume requires optimizer states and optimizer args")
-    tasks = cfg.agent_loop_manager_cfg.tasks
-    for task in tasks if isinstance(tasks, list) else [tasks]:
-        if not getattr(task.agent_loop_config, "require_turn_provenance", False):
+    has_direct_single_turn = False
+    for task in _iter_manager_tasks(cfg.agent_loop_manager_cfg):
+        loop = task.agent_loop_config
+        partial = _task_partial_rollout(task)
+        if isinstance(loop, SingleTurnAgentLoopConfig):
+            has_direct_single_turn = True
+            if partial and loop.sample_params is not None and not loop.sample_params.return_token_ids:
+                raise ValueError("Partial rollout requires sample_params.return_token_ids=True")
+            continue
+        if not getattr(loop, "require_turn_provenance", False):
             raise ValueError("Cross-weight-update rollout requires complete request provenance and MoE routes")
-        if getattr(task.produce_strategy_config, "enable_partial_rollout", False):
+        if partial:
             raise ValueError("Complete-turn pause cannot use token partial rollout")
+
+    if has_direct_single_turn:
+        if cfg.rollout_config.rollout_backend != "lmdeploy":
+            raise ValueError("Direct SingleTurn cross-weight-update rollout requires LMDeploy backend")
+        if isinstance(cfg.agent_loop_manager_cfg, DisaggAgentLoopManagerConfig):
+            raise ValueError("Direct SingleTurn cross-weight-update rollout does not support disaggregated mode")
 
 
 class BaseRLTrainerConfig(BaseModel):
@@ -609,6 +647,36 @@ class BaseRLTrainer:
     _distillation: DistillationTrainerAdapter
     _distillation_config: DistillationConfig | None
 
+    if TYPE_CHECKING:
+
+        async def _fit(self) -> None: ...
+
+    async def _abort_rollout_for_close(self) -> None:
+        """Close request gates and abort active backend generation before
+        closing owned agent tasks so shutdown never drains in-flight LLM
+        requests."""
+        if self._debug_train:
+            return
+        try:
+            await await_owned_operation(self.rollout_controller.abort_for_close.remote())
+        except Exception:
+            self.logger.exception("Failed to abort in-flight rollout requests before closing manager.")
+
+    async def _fit_and_shutdown_rollout(self) -> None:
+        try:
+            await self._fit()
+        finally:
+            # _fit first drains owned Agent Trials. Stop their model services
+            # and withdraw proxy routes while Ray and signal ownership remain live.
+            original_error = sys.exception() is not None
+            if not self._debug_train:
+                try:
+                    await await_owned_operation(self.rollout_controller.shutdown.remote())
+                except (Exception, asyncio.CancelledError):
+                    if not original_error:
+                        raise
+                    self.logger.exception("Rollout shutdown failed; original training error is preserved")
+
     def _init_common(self, cfg: BaseRLTrainerConfig, *, meta_path: str, logger_tag: str) -> None:
         distillation_config = cfg.distillation_config
         if distillation_config is not None and distillation_config.rollout_teachers:
@@ -631,6 +699,8 @@ class BaseRLTrainer:
         self._init_rollout_config(cfg, log_dir)
         self._ensure_rollout_proxy_config(cfg)
         self._init_runtime_flags(cfg)
+        if not self._debug_train:
+            get_store()
         self._advantage_estimator = cfg.advantage_estimator_config.build()
         self._cpu_resource_manager: CPUResourceManager | None = None
         self._num_workers = 1.0
@@ -763,8 +833,11 @@ class BaseRLTrainer:
             sync_weights_interval=cfg.sync_weights_interval,
             rollout_teacher_scorer_config=self._distillation.rollout_teacher_scorer_config,
             cross_weight_update_rollout=cfg.rollout_config.cross_weight_update_rollout,
+            enable_return_routed_experts=cfg.rollout_config.enable_return_routed_experts,
         )
         self.agent_loop_manager = cast(AgentLoopManager | DisaggAgentLoopManager, agent_loop_manager)
+        if _resolve_direct_partial_rollout_flag(cfg.agent_loop_manager_cfg):
+            ray.get(self.rollout_controller.set_enable_partial_rollout.remote(True))
 
         if self._enable_evaluate:
             assert cfg.eval_agent_loop_manager_cfg is not None
@@ -835,6 +908,10 @@ class BaseRLTrainer:
     def _checkpoint_due(self, cur_step: int) -> bool:
         interval = self._checkpoint_interval
         return interval is not None and interval > 0 and cur_step % interval == 0
+
+    def _is_eval_step(self, step: int) -> bool:
+        """Whether the completed ``step`` schedules a rollout evaluation."""
+        return self._enable_evaluate and step > 0 and step % self._evaluate_step == 0
 
     async def _maybe_save_checkpoint(self, cur_step: int) -> None:
         """Save checkpoint if interval condition is met."""
@@ -1017,10 +1094,19 @@ class BaseRLTrainer:
                     f"Discard invalid training group: task={task_name!r}, "
                     f"rollout_ids={[state.rollout_id for state in group]}, reason={exc}"
                 )
+                record_admission_decision(
+                    group,
+                    stage="train",
+                    accepted=False,
+                    reason="invalid_training_fields",
+                    detail=str(exc),
+                    train_step=train_step,
+                )
                 rejected_groups.append(group)
                 rejected_samples += len(group)
                 continue
 
+            record_admission_decision(group, stage="train", accepted=True, reason="accepted", train_step=train_step)
             valid_groups.append(group)
 
         if rejected_groups:
@@ -1411,6 +1497,7 @@ class BaseRLTrainer:
                             ),
                             "segment_count": data.extra_fields.get("agent_trace_segment_count"),
                             "artifacts": data.extra_fields.get("agent_artifacts"),
+                            "trace_selection": data.extra_fields.get("agent_trace_selection"),
                             "messages": data.extra_fields.get("agent_messages"),
                             "tools": data.extra_fields.get("agent_tools"),
                         },
@@ -1644,7 +1731,7 @@ class RLColocateTrainer(BaseRLTrainer):
 
     def fit(self):
         try:
-            asyncio.run(self._fit())
+            run_with_signals(self._fit_and_shutdown_rollout())
         finally:
             self._exp_tracker.close()
             close_trace()
@@ -1693,12 +1780,20 @@ class RLColocateTrainer(BaseRLTrainer):
                         f"[Step {train_step}] start to generate rollout experience for train step {train_step} "
                         f"with model step {model_step}"
                     )
+                    will_evaluate = self._is_eval_step(train_step)
+                    is_final_rollout = (
+                        not self._debug_rollout
+                        and train_step == self._total_train_steps
+                        and not will_evaluate
+                        and self._rollout_config.cross_weight_update_rollout is not None
+                    )
                     try:
                         with timer("produce_batch", step_timer_dict):
                             produce_result: ProduceBatchResult = await self.agent_loop_manager.produce_batch(
                                 self.train_batch_size,
                                 train_step=train_step,
                                 model_step=model_step,
+                                abort_on_pause=is_final_rollout,
                             )
                     finally:
                         await await_owned_operation(
@@ -1738,7 +1833,7 @@ class RLColocateTrainer(BaseRLTrainer):
                             model_step = train_step
 
                         eval_log_info = {}
-                        if weights_synced and self._enable_evaluate and train_step % self._evaluate_step == 0:
+                        if weights_synced and will_evaluate:
                             with timer("evaluation", step_timer_dict):
                                 eval_log_info.update(await self._run_evaluation(train_step))
                     else:
@@ -1751,6 +1846,7 @@ class RLColocateTrainer(BaseRLTrainer):
             cleanup_error: BaseException | None = None
             try:
                 if manager is not None:
+                    await self._abort_rollout_for_close()
                     await await_owned_operation(manager.close())
             except (Exception, asyncio.CancelledError) as exc:
                 cleanup_error = exc
@@ -1788,7 +1884,7 @@ class RLColocateTrainer(BaseRLTrainer):
     async def _sync_weights_and_save(self, train_step: int, step_timer_dict: dict) -> bool:
         """保存后切回共卡 rollout 资源。"""
         should_sync_weights = train_step % self._sync_weights_interval == 0
-        will_evaluate = self._enable_evaluate and train_step % self._evaluate_step == 0
+        will_evaluate = self._is_eval_step(train_step)
         needs_rollout_ready = train_step < self._total_train_steps or will_evaluate
         with timer("save_ckpt", step_timer_dict):
             await await_owned_operation(asyncio.to_thread(self.train_controller.offload, "optimizer"))
@@ -1968,7 +2064,7 @@ class RLDisaggregatedTrainer(BaseRLTrainer):
     def fit(self):
         # 对外同步 fit；内部用 async loop 组织 producer/consumer。
         try:
-            asyncio.run(self._fit())
+            run_with_signals(self._fit_and_shutdown_rollout())
         finally:
             self._exp_tracker.close()
             close_trace()
@@ -2097,23 +2193,37 @@ class RLDisaggregatedTrainer(BaseRLTrainer):
                         or sync_model_step == self._total_train_steps
                     )
 
+                    will_evaluate = self._is_eval_step(sync_model_step)
+                    skip_final_rollout_sync = (
+                        not empty_expired_batch
+                        and sync_model_step == self._total_train_steps
+                        and not will_evaluate
+                        and self._rollout_config.cross_weight_update_rollout is not None
+                    )
+
                     if need_sync and not self._debug_rollout:
-                        # 停止补采并安全暂停 LLM；live Agent 可继续工具/评分，checkpoint 不保存其进行中状态。
-                        with timer("pause_produce", step_timer_dict):
-                            await manager.pause_produce()
+                        if skip_final_rollout_sync:
+                            # Final train step without scheduled evaluation: skip draining in-flight
+                            # requests, weight transfer, and continue_produce; finally will abort and close.
+                            # Stop the background producer first so it cannot mutate sampler/replay_buffer
+                            # while the checkpoint reads them.
+                            manager.shutdown()
+                            with timer("save_ckpt", step_timer_dict):
+                                await self._maybe_save_checkpoint(sync_model_step)
+                                await await_owned_operation(asyncio.to_thread(self._maybe_save_hf, sync_model_step))
+                        else:
+                            # 停止补采并安全暂停 LLM；live Agent 可继续工具/评分，checkpoint 不保存其进行中状态。
+                            with timer("pause_produce", step_timer_dict):
+                                await manager.pause_produce()
 
-                        await self._sync_weights_and_save(sync_model_step, step_timer_dict)
+                            await self._sync_weights_and_save(sync_model_step, step_timer_dict)
 
-                        if (
-                            self._enable_evaluate
-                            and sync_model_step > 0
-                            and sync_model_step % self._evaluate_step == 0
-                        ):
-                            # eval 在恢复 producer 前执行，避免资源抢占。
-                            with timer("evaluation", step_timer_dict):
-                                eval_log_info.update(await self._run_evaluation(sync_model_step))
+                            if will_evaluate:
+                                # eval 在恢复 producer 前执行，避免资源抢占。
+                                with timer("evaluation", step_timer_dict):
+                                    eval_log_info.update(await self._run_evaluation(sync_model_step))
 
-                        await manager.continue_produce(model_step=sync_model_step)
+                            await manager.continue_produce(model_step=sync_model_step)
 
                 if empty_expired_batch:
                     # 空 expired 不推进训练步。
@@ -2128,6 +2238,7 @@ class RLDisaggregatedTrainer(BaseRLTrainer):
             async def close() -> None:
                 if manager is not None:
                     manager.shutdown()
+                await self._abort_rollout_for_close()
                 outcome: tuple[Any, ...] = ()
                 if producer_task is not None:
                     # Let the parked producer observe the finish event before forcing cancellation.

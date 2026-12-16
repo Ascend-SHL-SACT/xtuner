@@ -12,7 +12,7 @@ Bad Tests:
 import logging
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from xtuner.v1.rl.rollout.controller import RolloutController, RolloutRequestState
 from xtuner.v1.rl.rollout.cross_weight_update_rollout import CrossWeightUpdateRolloutConfig
@@ -37,7 +37,8 @@ class _FakeSessionServer:
         self.url = url
         self.status = status or {"failures": {}}
         self.seal_requests = _remote(None, calls, f"seal:{url}")
-        self.drain_requests = _remote(None, calls, f"drain:{url}")
+        self.close_requests = _remote(None, calls, f"close:{url}")
+        self.drain_requests = _remote({"pending_backend": {}}, calls, f"drain:{url}")
         self.install_request_version = _remote(None, calls, f"install:{url}")
         self.reopen_requests = _remote(None, calls, f"reopen:{url}")
         self.request_status = _remote(self.status, calls, f"status:{url}")
@@ -46,6 +47,7 @@ class _FakeSessionServer:
 class _FakeWorker:
     def __init__(self, url, calls, *, server=None, pause_result=True, continue_result=True):
         self.session_url = url
+        self.server = server
         self.actor = SimpleNamespace(
             get_session_server=_remote(server, calls, f"get_server:{url}"),
             pause_generation=_remote(pause_result, calls, f"pause_backend:{url}"),
@@ -99,6 +101,37 @@ class TestRolloutControllerRequestBarrier(unittest.TestCase):
         controller.logger = logging.getLogger(__name__)
         controller._request_state = RolloutRequestState()
         return controller, calls, workers
+
+    def test_repeated_abort_reuses_paused_barrier(self):
+        controller, calls, _ = self._build(worker_count=2)
+        with patch("xtuner.v1.rl.rollout.controller.ray.get", side_effect=lambda refs, timeout=None: refs):
+            controller.pause_generation()
+            calls.clear()
+            controller.abort_workers()
+            controller.abort_workers()
+        self.assertEqual(
+            [label for label, _ in calls],
+            ["pause_backend:http://s0", "pause_backend:http://s1"] * 2,
+        )
+
+    def test_close_failure_does_not_publish_paused_barrier(self):
+        # 关闸 RPC 失败时 abort_for_close 必须抛出，且不能留下已 paused 的坏 barrier；
+        # 下一次 abort 仍要重新广播后端 pause。
+        controller, calls, workers = self._build(worker_count=1)
+        workers[0].server.close_requests = SimpleNamespace(
+            remote=MagicMock(side_effect=RuntimeError("gate close failed"))
+        )
+
+        with patch("xtuner.v1.rl.rollout.controller.ray.get", side_effect=lambda refs, timeout=None: refs):
+            with self.assertRaisesRegex(RuntimeError, "gate close failed"):
+                controller.abort_for_close()
+            workers[0].server.close_requests = _remote(None, calls, "close:http://s0")
+            calls.clear()
+            controller.abort_for_close()
+
+        labels = [label for label, _ in calls]
+        self.assertIn("close:http://s0", labels)
+        self.assertIn("pause_backend:http://s0", labels)
 
     def test_pause_seals_every_server_before_pausing_backends(self):
         controller, calls, _ = self._build(worker_count=2)

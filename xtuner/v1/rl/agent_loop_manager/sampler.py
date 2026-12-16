@@ -1,16 +1,17 @@
 import copy
 from pathlib import Path
-from typing import Iterator, Optional, cast
+from typing import Any, Iterator, Optional, cast
+from uuid import uuid4
 
-import ray
 import torch
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from transformers import AutoTokenizer, PreTrainedTokenizer, PreTrainedTokenizerFast
-from xtuner.v1.data_proto.rl_data import MM_PIXEL_FIELDS, RolloutState, Status
+from xtuner.v1.data_proto.rl_data import RolloutState, Status
 from xtuner.v1.datasets.config import DataloaderConfig
 from xtuner.v1.datasets.dataloader import Dataloader
 from xtuner.v1.rl.replay_buffer import ReplayBuffer
+from xtuner.v1.rl.utils.ray_utils import put_to_ray
 from xtuner.v1.utils import XTUNER_DETERMINISTIC
 from xtuner.v1.utils.logger import get_logger
 
@@ -44,7 +45,7 @@ class SamplerConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid", arbitrary_types_allowed=True)
     dataloader_cfg: DataloaderConfig
-    prompt_repeat_k: int = 1
+    prompt_repeat_k: int = Field(default=1, ge=1)
 
     def build(
         self, tokenizer: PreTrainedTokenizer | PreTrainedTokenizerFast | str, replay_buffer: ReplayBuffer
@@ -59,16 +60,16 @@ class SamplerConfig(BaseModel):
         return Sampler(dataloader=dataloader, prompt_repeat_k=self.prompt_repeat_k, replay_buffer=replay_buffer)
 
 
-# TODO: The best solution is to put it in the fake_collator,
-# but it will cause a deadlock problem, so it is temporarily placed here.
-# The best solution should be to start the dataloader using spawn.
-def put_to_ray(data: RolloutState) -> RolloutState:
-    if hasattr(data, "mm_info") and data.mm_info is not None:
-        for name in MM_PIXEL_FIELDS:
-            value = data.mm_info.get(name, None)
-            if value is not None and not isinstance(value, ray.ObjectRef):
-                data.mm_info[name] = ray.put(value)
-    return data
+def _clone_rollout_state(data: RolloutState) -> RolloutState:
+    """Clone a prompt ``RolloutState`` without per-element deepcopy over large
+    prompt token-ID lists."""
+    memo: dict[int, Any] = {}
+    train_prompt_ids = data.extra_fields.get("train_prompt_ids")
+    if isinstance(train_prompt_ids, list):
+        memo[id(train_prompt_ids)] = list(train_prompt_ids)
+    if data.prompt_ids is not None:
+        memo[id(data.prompt_ids)] = list(data.prompt_ids)
+    return copy.deepcopy(data, memo)
 
 
 class _DatasetSampler:
@@ -104,12 +105,12 @@ class _DatasetSampler:
 
         group_data = []
         for item_idx in range(self.prompt_repeat_k):
-            new_data = copy.deepcopy(data)
+            new_data = _clone_rollout_state(data)
             rollout_id = rollout_id_base + item_idx
             new_data.group_id = group_id
             new_data.rollout_id = rollout_id
-            if XTUNER_DETERMINISTIC:
-                new_data.session_id = rollout_id
+            # A fresh Attempt owns its identity before routing, tracing or observation.
+            new_data.session_id = rollout_id if XTUNER_DETERMINISTIC else uuid4().int
             # Deprecated compatibility field for downstream libraries.
             # TODO: remove after callers migrate to rollout_id.
             new_data.uid = rollout_id

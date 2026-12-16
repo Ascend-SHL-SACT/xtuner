@@ -1,6 +1,7 @@
 import time
+from bisect import bisect_right
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple, TypedDict
 
 import ray
 from pydantic import BaseModel, ConfigDict, Field
@@ -8,10 +9,42 @@ from pydantic import BaseModel, ConfigDict, Field
 from xtuner.v1.data_proto.rl_data import RolloutState, discard_rollout_state
 from xtuner.v1.utils import get_logger
 
+from .trace_selection import _select_train_trace_segments, _trace_message_key
+
 
 _STORE_NAME = "rollout_trace_store"
 _STORE_NAMESPACE = "xtuner_rollout"
 _handle_cache: Any = None
+_MULTIMODAL_PREFIX = "native-mm-prefix:"
+
+
+def _matches_multimodal_prefix_contract(
+    seg: "TokenizedSegment", message_keys: list[str] | None, tools: Any = None
+) -> bool:
+    if message_keys is None:
+        return True
+    if seg.tools != tools or not seg.messages or len(seg.messages) > len(message_keys):
+        return False
+    seg_keys = [_trace_message_key(m, ignore_reasoning=(m.get("role") == "assistant")) for m in seg.messages]
+    return message_keys[: len(seg_keys)] == seg_keys
+
+
+def _has_unrendered_committed_descendant(node: "TreeNode") -> bool:
+    """Return True if any committed multimodal descendant lacks a
+    rendered_prompt."""
+    stack = list(node.children.values())
+    while stack:
+        cur = stack.pop()
+        seg = cur.value
+        if (
+            isinstance(seg, TokenizedSegment)
+            and seg.finish_reason is not None
+            and seg.image_keys is not None
+            and seg.rendered_prompt is None
+        ):
+            return True
+        stack.extend(cur.children.values())
+    return False
 
 
 def _free_ray_refs(obj: Any):
@@ -126,6 +159,10 @@ def _assemble_trace(nodes: List["TreeNode"], session_id: str) -> dict:
         trace["input_ids"].extend(node_val.token_ids)
         trace["labels"].extend(node_val.labels)
         trace["logprobs"].extend(node_val.logprobs)
+        if node_val.image_data:
+            trace.setdefault("image_data", []).extend(node_val.image_data)
+            if node is not nodes[0]:
+                trace["image_data_in_response"] = True
         expert_keys.append(node_val.expert_key)
         if node_val.tool_call_count is not None:
             tool_call_counts.append(node_val.tool_call_count)
@@ -205,6 +242,11 @@ class TokenizedSegment(BaseModel):
     labels: List[int] | None = Field(default=None, repr=False)
     logprobs: List[float] | None = Field(default=None, repr=False)
     expert_key: Any = Field(default=None, repr=False)
+    expert_layout: tuple[int, int, str] | None = Field(default=None, repr=False)
+    image_data: list[str] | None = Field(default=None, repr=False)
+    image_keys: list[str] | None = Field(default=None, repr=False)
+    multimodal_prefix_eligible: bool = False
+    rendered_prompt: str | None = Field(default=None, repr=False)
     # Assistant turns only: number of tool calls in that turn (0 = plain reply).
     # ``None`` on prompt-delta segments and on assistant turns written before
     # the field existed; export reports ``None`` when any assistant turn is
@@ -213,6 +255,11 @@ class TokenizedSegment(BaseModel):
     # Shared refs survive this store's release through Ray reference counting; legacy refs are freed explicitly.
     routed_experts_shared: bool = False
     length: int | None = None
+    # Only a committed response stores transcript metadata. Tokens, versions
+    # and routing remain owned by the original Trie nodes on its parent path.
+    messages: list[dict[str, Any]] | None = Field(default=None, repr=False)
+    tools: Any = Field(default=None, repr=False)
+    finish_reason: Literal["stop", "length"] | None = None
 
     def model_post_init(self, _):
         if self.labels is None:
@@ -280,7 +327,6 @@ class Trie:
                 node = node.children[key]
                 break
 
-        node.written_at = time.time()
         if node.value is not None and (
             getattr(node.value, "request_id", None) is not None or getattr(value, "request_id", None) is not None
         ):
@@ -289,6 +335,7 @@ class Trie:
                 f"Conflicting trace write: old_request_id={getattr(node.value, 'request_id', None)} "
                 f"new_request_id={getattr(value, 'request_id', None)}"
             )
+        node.written_at = time.time()
         node.value = value
 
     def search(self, text: str, filter_none: bool = False) -> Tuple[str, List["TreeNode"]]:
@@ -378,6 +425,16 @@ class Trie:
                 break
 
 
+class TraceExportStats(TypedDict):
+    observed_generated_tokens: int
+    supervised_tokens: int
+    dropped_generated_tokens: int
+    rollback_dropped_tokens: int
+    unpromoted_ancestor_tokens: int
+    rollback_dropped_request_ids: list[str]
+    unpromoted_ancestor_request_ids: list[str]
+
+
 @ray.remote(num_cpus=0)
 class RolloutTraceStore:
     """Actor for managing trace stores (Tries) across different rollout
@@ -388,6 +445,150 @@ class RolloutTraceStore:
         self.sessions: Dict[str, Trie] = {}
         self.objects: Dict[str, ray.ObjectRef] = {}
         self.updated_at: Dict[str, float] = {}
+        self._discarded_sessions: set[str] = set()
+
+    def export_session(
+        self,
+        session_id: str,
+        observed_request_ids: Sequence[str] | None = None,
+        *,
+        enable_last_assistant_rollback: bool = False,
+        require_routed_experts: bool = False,
+        return_stats: bool = False,
+    ):
+        """Return the exported traces, or (traces, stats) when requested.
+
+        Request terminals are enumerated only for this export. No second node store, cached ancestry or reconstructed
+        training tokens are retained. An incomplete session returns the original Failure in either mode. If labels are
+        malformed, stats is None and the trace stays with its existing consumer so normal validation and cleanup retain
+        ownership.
+        """
+        from mini_agent import Failure
+
+        trie = self.sessions.get(session_id)
+        if trie is None:
+            return Failure("TRACE_INCOMPLETE", "trace", f"empty committed session {session_id}")
+        terminals = []
+        stack = [(trie.root, "")]
+        while stack:
+            node, text = stack.pop()
+            value = node.value
+            if isinstance(value, TokenizedSegment) and (value.messages is not None or value.finish_reason is not None):
+                if not value.request_id or value.messages is None or value.finish_reason is None:
+                    raise RuntimeError("committed trace terminal is missing sampling provenance or metadata")
+                terminals.append((text, node))
+            stack.extend((child, text + tail) for tail, child in node.children.items())
+        terminals.sort(key=lambda entry: entry[1].written_at)
+        records = {node.value.request_id: (text, node) for text, node in terminals}
+        if len(records) != len(terminals):
+            raise RuntimeError("committed trace contains duplicate request terminals")
+        if observed_request_ids is not None:
+            if len(set(observed_request_ids)) != len(observed_request_ids):
+                return Failure("TRACE_INCOMPLETE", "trace", "repeated observed request ID")
+            if not set(observed_request_ids) <= records.keys():
+                return Failure("TRACE_INCOMPLETE", "trace", "missing observed request records")
+            selected = {rid: records[rid] for rid in observed_request_ids}
+        else:
+            selected = records
+        if not selected:
+            return Failure("TRACE_INCOMPLETE", "trace", "empty observed session")
+
+        # An explicit observation set must cover every real path owner. Node
+        # IDs never fill missing client observations. Corruption still raises.
+        parents, depths = set(), {}
+        observed_nodes: dict[int, TokenizedSegment] = {}
+        for rid, (_, terminal) in selected.items():
+            node, depth = terminal, 0
+            while node is not trie.root:
+                segment = node.value
+                if not isinstance(segment, TokenizedSegment) or not segment.request_id or segment.model_step is None:
+                    raise RuntimeError("committed trace segment is missing sampling provenance")
+                if segment.request_id not in records:
+                    raise RuntimeError("committed trace contains an unrelated request")
+                if segment.request_id not in selected:
+                    return Failure("TRACE_INCOMPLETE", "trace", "trace contains an unobserved ancestor")
+                if return_stats:
+                    observed_nodes[id(node)] = segment
+                if node is not terminal and segment.finish_reason is not None:
+                    parents.add(segment.request_id)
+                depth += 1
+                node = node.parent
+            depths[rid] = depth
+
+        ordered = list(selected)
+        _, selection = _select_train_trace_segments(
+            [
+                {
+                    "messages": selected[rid][1].value.messages,
+                    "tools": selected[rid][1].value.tools,
+                    "request_ids": [rid],
+                }
+                for rid in ordered
+            ],
+            enabled=enable_last_assistant_rollback,
+        )
+        retained = {ordered[index] for index in selection["retained_segment_indices"]}
+        # Determine leaves before rollback: deleting a child cannot promote an
+        # ancestor into a fresh training sample.
+        leaves = [rid for rid in ordered if rid not in parents and rid in retained]
+        leaves.sort(key=lambda rid: depths[rid], reverse=True)
+        claimed: set[int] = set()
+        exported = []
+        for rid in leaves:
+            text, terminal = selected[rid]
+            expected_ids = [request_id for request_id in ordered if request_id != rid] + [rid]
+            trace = self.export_training_trace(session_id, text, expected_request_ids=expected_ids)
+            if require_routed_experts and trace["routed_experts"] is None:
+                return Failure("TRACE_INCOMPLETE", "trace", "trace is missing routed experts")
+            path, node = [], terminal
+            while node is not trie.root:
+                path.append(node)
+                node = node.parent
+            offset = 0
+            for node in reversed(path):
+                size = len(node.value.token_ids)
+                if id(node) in claimed:
+                    trace["labels"][offset : offset + size] = [-100] * size
+                offset += size
+            # Claim actual shared nodes, not request IDs: another branch may
+            # reuse only a request's prompt while keeping its response unique.
+            claimed.update(id(node) for node in path)
+            exported.append({**trace, "finish_reason": terminal.value.finish_reason})
+        if not return_stats:
+            return exported
+
+        # 按原始节点的标签确认生成量。零 token 回复可在全掩码的 prompt 上结束。
+        uncovered = {rid: 0 for rid in ordered if id(selected[rid][1]) not in claimed}
+        observed = 0
+        for node_id, segment in observed_nodes.items():
+            labels = segment.labels
+            if labels is None or len(labels) != len(segment.token_ids):
+                # 标签不完整时无法出具统计，仍由原训练转换负责验证和清理。
+                return exported, None
+            generated = len(labels) - labels.count(-100)
+            observed += generated
+            if generated and node_id not in claimed:
+                owner = segment.request_id
+                assert owner is not None  # Validated while walking the observed paths.
+                uncovered[owner] = uncovered.get(owner, 0) + generated
+
+        # 回滚撤回以消息选择回执为准。共享路径已经监督的标签不再计入丢失。
+        rollback_ids = [rid for rid in ordered if rid not in retained]
+        ancestor_ids = [rid for rid in ordered if rid in uncovered and rid in retained]
+        supervised = sum(len(trace["labels"]) - trace["labels"].count(-100) for trace in exported)
+        rollback = sum(uncovered.get(rid, 0) for rid in rollback_ids)
+        unpromoted = sum(uncovered[rid] for rid in ancestor_ids)
+        assert observed == supervised + rollback + unpromoted, "Observed response tokens must be fully accounted for"
+        stats: TraceExportStats = {
+            "observed_generated_tokens": observed,
+            "supervised_tokens": supervised,
+            "dropped_generated_tokens": observed - supervised,
+            "rollback_dropped_tokens": rollback,
+            "unpromoted_ancestor_tokens": unpromoted,
+            "rollback_dropped_request_ids": rollback_ids,
+            "unpromoted_ancestor_request_ids": ancestor_ids,
+        }
+        return exported, stats
 
     def get_or_create(self, session_id: str) -> Trie:
         """Get the Trie for a session, or create one if it doesn't exist.
@@ -398,6 +599,9 @@ class RolloutTraceStore:
         Returns:
             Trie: The Trie instance associated with the session.
         """
+        if session_id in self._discarded_sessions:
+            # 已废弃会话不再入表，避免晚到 search()/keys() 重建永不释放的空 Trie。
+            return Trie()
         if session_id not in self.sessions:
             self.sessions[session_id] = Trie()
         return self.sessions[session_id]
@@ -426,8 +630,158 @@ class RolloutTraceStore:
             key (str): The key string.
             value (Any): The trace segment/value to store.
         """
+        if session_id in self._discarded_sessions:
+            # 该会话已因未结算废弃，忽略晚到写回，避免重建无人释放的 Trie 并钉住 R3 ObjectRef。
+            return None
         trie = self.get_or_create(session_id)
         return trie.insert(key, value)
+
+    def get_turn_tokens(self, session_id: str, request_id: str) -> dict[str, Any]:
+        """Return one leased turn's sampled IDs and at most three preceding
+        context IDs."""
+        trie = self.sessions.get(session_id)
+        terminal = None
+        stack = [trie.root] if trie is not None and request_id else []
+        while stack:
+            node = stack.pop()
+            stack.extend(node.children.values())
+            segment = node.value
+            if (
+                not isinstance(segment, TokenizedSegment)
+                or segment.request_id != request_id
+                or not segment.finish_reason
+            ):
+                continue
+            if (
+                terminal is not None
+                or segment.model_step is None
+                or segment.messages is None
+                or not segment.routed_experts_shared
+            ):
+                raise ValueError("Expected one committed leased turn")
+            terminal = node
+        if terminal is None:
+            raise ValueError("Expected one committed leased turn")
+
+        # 仅按已提交标签取真实输出。空回复的终点可能就是全掩码的 prompt 增量。
+        turn = terminal.value
+        labels = turn.labels
+        if labels is None or len(labels) != len(turn.token_ids):
+            raise ValueError("Invalid committed turn labels")
+        start = next((i for i, label in enumerate(labels) if label != -100), len(labels))
+        output_ids = [token for token, label in zip(turn.token_ids, labels) if label != -100]
+        tail = turn.token_ids[max(0, start - 3) : start]
+        parent = terminal.parent
+        while len(tail) < 3 and parent is not None and parent.parent is not None:
+            tail = parent.value.token_ids[len(tail) - 3 :] + tail
+            parent = parent.parent
+        return {"prompt_tail": tail, "output_ids": output_ids, "finish_reason": turn.finish_reason}
+
+    def find_multimodal_prefix(
+        self,
+        session_id: str,
+        prompt_ids: list[int],
+        image_spans: list[tuple[int, int]],
+        image_keys: list[str],
+        expert_layout: tuple[int, int, str] | None,
+        message_keys: list[str] | None = None,
+        tools: Any = None,
+    ) -> tuple[str, int, int]:
+        """Find the longest reusable prefix ending at an unambiguous committed
+        response.
+
+        Walks the entire session Trie (including zero-image pure-text ancestors)
+        so a pure-text Turn 1 transitions seamlessly into a multimodal Turn 2.
+        When the matched parent is a pure-text segment (``image_keys is None``),
+        the returned insertion base includes ``_MULTIMODAL_PREFIX`` to isolate
+        multimodal child edges from plain-text ``Trie.search``.
+        """
+        trie = self.sessions.get(session_id)
+        if trie is None:
+            return "", 0, 0
+        image_ends = [end for _, end in image_spans]
+        matches: dict[int, tuple[str, int] | None] = {}
+        stack = [(k, n, 0, 0) for k, n in trie.root.children.items()]
+        while stack:
+            key, node, offset, img_off = stack.pop()
+            seg = node.value
+            if (
+                not isinstance(seg, TokenizedSegment)
+                or not seg.multimodal_prefix_eligible
+                or seg.expert_layout != expert_layout
+            ):
+                continue
+            end = offset + len(seg.token_ids)
+            if prompt_ids[offset:end] != seg.token_ids:
+                continue
+            seg_image_keys = seg.image_keys or []
+            img_end = bisect_right(image_ends, end, lo=img_off)
+            if (img_end < len(image_spans) and image_spans[img_end][0] < end) or (
+                image_keys[img_off:img_end] != seg_image_keys
+            ):
+                continue
+            if (
+                seg.finish_reason is not None
+                and (seg.token_ids or end < len(prompt_ids))
+                and _matches_multimodal_prefix_contract(seg, message_keys, tools)
+            ):
+                # 同长度有多个匹配兄弟回复时，不能猜测该前缀来自哪次采样。
+                insert_base = key if seg.image_keys is not None else key + _MULTIMODAL_PREFIX
+                matches[end] = (insert_base, img_end) if end not in matches else None
+            stack.extend((key + edge, child, end, img_end) for edge, child in node.children.items())
+        best = max(((e, v) for e, v in matches.items() if v is not None), default=None)
+        return (best[1][0], best[0], best[1][1]) if best is not None else ("", 0, 0)
+
+    def find_multimodal_text_prefix(
+        self,
+        session_id: str,
+        prompt_text: str,
+        image_keys: list[str],
+        message_keys: list[str],
+        tools: Any = None,
+    ) -> tuple[str, list[int], int, bool]:
+        """Find the longest committed prefix by rendered prompt text, image
+        keys, and message keys for multimodal TITO."""
+        trie = self.sessions.get(session_id)
+        if trie is None or not prompt_text:
+            return "", [], 0, False
+        matches: dict[int, tuple[str, TreeNode, int] | None] = {}
+        stack = [(k, n, 0) for k, n in trie.root.children.items()]
+        while stack:
+            key, node, img_off = stack.pop()
+            seg = node.value
+            if not isinstance(seg, TokenizedSegment) or not seg.multimodal_prefix_eligible:
+                continue
+            seg_image_keys = seg.image_keys or []
+            img_end = img_off + len(seg_image_keys)
+            if img_end > len(image_keys) or image_keys[img_off:img_end] != seg_image_keys:
+                continue
+            node_rendered = seg.rendered_prompt if seg.image_keys is not None else key
+            if (
+                seg.finish_reason is not None
+                and node_rendered
+                and prompt_text.startswith(node_rendered)
+                and _matches_multimodal_prefix_contract(seg, message_keys, tools)
+            ):
+                plen = len(node_rendered)
+                if seg.token_ids or plen < len(prompt_text):
+                    matches[plen] = (node_rendered, node, img_end) if plen not in matches else None
+            stack.extend((key + edge, child, img_end) for edge, child in node.children.items())
+        best = max(((plen, val) for plen, val in matches.items() if val is not None), default=None)
+        if best is None:
+            return "", [], 0, False
+        rendered, leaf, img_count = best[1]
+        segs: list[TokenizedSegment] = []
+        cur: TreeNode | None = leaf
+        while cur is not None and cur is not trie.root:
+            assert isinstance(cur.value, TokenizedSegment)
+            segs.append(cur.value)
+            cur = cur.parent
+        segs.reverse()
+        prefix_expert_ready = all(s.expert_key is not None for s in segs) and not _has_unrendered_committed_descendant(
+            leaf
+        )
+        return rendered, [tok for s in segs for tok in s.token_ids], img_count, prefix_expert_ready
 
     def search(self, session_id: str, text: str, filter_none: bool = False):
         """Search the longest prefix in a session's Trie.
@@ -455,17 +809,21 @@ class RolloutTraceStore:
         trie = self.sessions.pop(session_id) if key is None else self.sessions[session_id]
         trie.release(key)
 
-    def release_sessions(self, session_ids: list[str]) -> list[str]:
+    def release_sessions(self, session_ids: list[str], *, discard: bool = False) -> list[str]:
         """Release existing trace sessions in one actor call.
 
         Args:
             session_ids (list[str]): Session identifiers that no longer own live rollout state.
+            discard (bool): Whether to record the sessions as discarded so late trace writes do not
+                recreate orphaned Tries.
 
         Returns:
             list[str]: Session identifiers that existed and were released.
         """
         released_session_ids = []
         for session_id in dict.fromkeys(session_ids):
+            if discard:
+                self._discarded_sessions.add(session_id)
             if session_id not in self.sessions:
                 continue
             self.release(session_id)
@@ -475,6 +833,7 @@ class RolloutTraceStore:
     def release_all(self):
         """Release all sessions and free associated resources."""
         self.release_sessions(list(self.sessions))
+        self._discarded_sessions.clear()
         self.objects.clear()
         self.updated_at.clear()
 
@@ -591,6 +950,8 @@ class RolloutTraceStore:
             "request_ids": path_ids,
             "routed_experts": trace["routed_experts"],
             "routed_experts_shared": shared,
+            **({"image_data": trace["image_data"]} if "image_data" in trace else {}),
+            **({"image_data_in_response": True} if trace.get("image_data_in_response") else {}),
         }
 
     def _match_nodes(self, session_id: str, prompt_text: str) -> List["TreeNode"]:

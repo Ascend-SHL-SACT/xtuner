@@ -7,7 +7,7 @@ from enum import Enum, auto
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, InstanceOf, model_validator
 
 from transformers import PreTrainedTokenizer, PreTrainedTokenizerFast
 from xtuner.v1.data_proto.rl_data import Status
@@ -36,7 +36,7 @@ from .produce_utils import (
     _TaskRunner,
     _TaskSamplerView,
     allocate_task_batch_sizes,
-    check_timeout_training_rerollout,
+    check_expired_rerollout,
     get_pending_task_counts,
     manager_state_path,
     refresh_for_all_tasks,
@@ -57,15 +57,16 @@ class DisaggTaskSpecConfig(BaseModel):
 
     task_name: str
     weight: float = Field(default=1.0, ge=0.0)
-    agent_loop_config: AgentLoopConfig
+    # Keep scalar and segmented config subclasses intact across Pydantic validation.
+    agent_loop_config: InstanceOf[AgentLoopConfig[Any]]
     judger_config: JudgerConfig | ComposedJudgerConfig | None = None
     is_valid_sample_fn: IsValidSampleFn | None = None
     produce_strategy_config: DisaggProduceStrategyConfig = DisaggAsyncProduceStrategyConfig()
     sampler_config: SamplerConfig
 
     @model_validator(mode="after")
-    def _check_timeout_training_rerollout(self) -> DisaggTaskSpecConfig:
-        check_timeout_training_rerollout(self.agent_loop_config, self.produce_strategy_config)
+    def _check_expired_rerollout(self) -> DisaggTaskSpecConfig:
+        check_expired_rerollout(self.agent_loop_config, self.produce_strategy_config)
         return self
 
 
@@ -86,6 +87,7 @@ class DisaggAgentLoopManagerConfig(BaseModel):
         rollout_teacher_scorer_config: RolloutTeacherScorerConfig | None = None,
         *,
         cross_weight_update_rollout: CrossWeightUpdateRolloutConfig | None = None,
+        enable_return_routed_experts: bool = False,
     ) -> DisaggAgentLoopManager:
         tasks = self.tasks if isinstance(self.tasks, list) else [self.tasks]
         if not tasks:
@@ -104,11 +106,13 @@ class DisaggAgentLoopManagerConfig(BaseModel):
                 logger=logger,
                 is_valid_sample_fn=task_cfg.is_valid_sample_fn,
                 rollout_teacher_scorer_config=rollout_teacher_scorer_config,
+                require_routed_experts=enable_return_routed_experts,
             )
             produce_strategy = task_cfg.produce_strategy_config.build(
                 sync_weights_interval=sync_weights_interval,
-                rollout_controller=rollout_controller,
-                retain_live_tasks=cross_weight_update_rollout is not None,
+                retain_live_tasks=(
+                    cross_weight_update_rollout is not None and task_cfg.agent_loop_config.requires_rollout_proxy
+                ),
             )
             sampler = task_cfg.sampler_config.build(tokenizer=tokenizer, replay_buffer=replay_buffer)
             task_runners.append(

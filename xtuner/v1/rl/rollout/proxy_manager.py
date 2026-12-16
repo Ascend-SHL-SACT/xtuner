@@ -29,6 +29,12 @@ class RolloutProxyManager(RolloutWorkerLifecycleListener):
     _PROBE_MAX_TOKENS = 1024
 
     def __init__(self, config: "RolloutConfig"):
+        for field, env in (
+            ("routed_proxy_url", "ROLLOUT_PROXY_URL"),
+            ("routed_proxy_admin_url", "ROLLOUT_PROXY_ADMIN_URL"),
+        ):
+            if not getattr(config, field):
+                raise ValueError(f"RolloutConfig must set {field} (e.g. from {env}) when enable_proxy=True.")
         self._cross_weight_update_rollout = config.cross_weight_update_rollout is not None
         self._model_name = config.model_name
         self._routed_proxy_url = config.routed_proxy_url
@@ -39,7 +45,9 @@ class RolloutProxyManager(RolloutWorkerLifecycleListener):
         if config.session_affinity:
             from .affinity_router import SessionAffinityRouter
 
-            self._affinity = SessionAffinityRouter(ray.util.get_node_ip_address())
+            self._affinity = SessionAffinityRouter(
+                ray.util.get_node_ip_address(), client_max_size=config.session_http_max_body_bytes
+            )
 
     def replace_registered_session_urls(self, session_urls: Iterable[str]) -> None:
         if self._affinity is not None:
@@ -83,8 +91,9 @@ class RolloutProxyManager(RolloutWorkerLifecycleListener):
                     self._register_session_url(worker.session_url)
 
     def retire_sessions(self, session_ids: list[str]) -> None:
-        if self._affinity is not None:
-            self._affinity.retire_sessions(session_ids)
+        affinity = self._affinity
+        if affinity is not None:
+            affinity.retire_sessions(session_ids)
 
     def close(self) -> None:
         try:
@@ -141,7 +150,7 @@ class RolloutProxyManager(RolloutWorkerLifecycleListener):
         )
         # Turn mode must probe after publication with a session it can retire; an unowned probe would leave a
         # live session that the next barrier has to drain.
-        attempts = 1 if self._cross_weight_update_rollout else self._CHECK_ATTEMPTS
+        attempts = self._CHECK_ATTEMPTS
         for attempt in range(1, attempts + 1):
             if self._cross_weight_update_rollout:
                 session_id = uuid4().hex

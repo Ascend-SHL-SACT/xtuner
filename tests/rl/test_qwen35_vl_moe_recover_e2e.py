@@ -95,7 +95,7 @@ class TestQwen35VLMoECheckpointEngineRecoveryE2E(unittest.TestCase):
                 "XTUNER_DETERMINISTIC": "false",
                 "XTUNER_TEST_IMMEDIATE_RECOVERY": "1",
             },
-            unset=("RAY_ADDRESS","PYTORCH_CUDA_ALLOC_CONF"),
+            unset=("RAY_ADDRESS", "PYTORCH_CUDA_ALLOC_CONF"),
         )
         ray.init(address="local", num_cpus=256, num_gpus=8, ignore_reinit_error=True)
 
@@ -152,14 +152,14 @@ class TestQwen35VLMoECheckpointEngineRecoveryE2E(unittest.TestCase):
     def _install_rollout_probe(self, trainer: Any) -> None:
         original_produce_batch = trainer.agent_loop_manager.produce_batch
 
-        async def produce_batch_wrapper(batch_size: int, train_step: int, *, model_step: int) -> Any:
+        async def produce_batch_wrapper(batch_size: int, train_step: int, *, model_step: int, **kwargs) -> Any:
             batch_size = TRAIN_BATCH_SIZE_BY_STEP.get(train_step, batch_size)
             self._record_event(f"rollout_{train_step}_started")
             if train_step == 2:
                 self._rollout_step_2_started.set()
 
             try:
-                result = await original_produce_batch(batch_size, train_step, model_step=model_step)
+                result = await original_produce_batch(batch_size, train_step, model_step=model_step, **kwargs)
                 self._produce_calls.append(
                     {
                         "batch_size": batch_size,
@@ -192,8 +192,7 @@ class TestQwen35VLMoECheckpointEngineRecoveryE2E(unittest.TestCase):
             logger.info(f"[recovery-test] sync_weights_and_save enter train_step={train_step}")
             weights_synced = original_sync_weights_and_save(train_step, step_timer_dict)
             logger.info(
-                f"[recovery-test] sync_weights_and_save exit train_step={train_step} "
-                f"weights_synced={weights_synced}"
+                f"[recovery-test] sync_weights_and_save exit train_step={train_step} weights_synced={weights_synced}"
             )
             if weights_synced:
                 has_registered_checkpoint = trainer.train_controller.has_registered_weight_checkpoint()
@@ -209,10 +208,7 @@ class TestQwen35VLMoECheckpointEngineRecoveryE2E(unittest.TestCase):
                     if not has_registered_checkpoint:
                         raise AssertionError("Train step 1 did not register a checkpoint-engine checkpoint.")
                     rank_0_state = self._get_rank_0_lifecycle_state(trainer)
-                    logger.info(
-                        f"[recovery-test] set step_1_weight_update_finished "
-                        f"rank0_state={rank_0_state}"
-                    )
+                    logger.info(f"[recovery-test] set step_1_weight_update_finished rank0_state={rank_0_state}")
                     self._step_1_weight_update_finished.set()
             return weights_synced
 
