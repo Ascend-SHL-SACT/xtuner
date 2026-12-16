@@ -1,5 +1,6 @@
 import json
 import multiprocessing as py_mp
+import os
 from collections.abc import Callable
 from concurrent.futures import Future
 from pathlib import Path
@@ -60,6 +61,33 @@ def init_world_mesh():
     # TODO: Support hsdp_sharding_size
     fsdp_mesh = init_device_mesh(device, (world_size,))
     return fsdp_mesh
+
+
+# XTUNER_VIT_KEEP_PARAMS=1 (default off) keeps the ViT and projector parameters unsharded
+# between a micro-batch forward and its backward. By default FSDP2 reshards them after the
+# forward and all-gathers them again before the backward; skipping that reshard saves one
+# all-gather of these modules per micro-batch. FSDP still reshards them after the backward, so
+# gradient reduce-scatter and optimizer-state sharding are unchanged. The cost is the ViT and
+# projector bf16 parameters staying unsharded across that interval.
+def _vit_keep_params_enabled() -> bool:
+    return os.environ.get("XTUNER_VIT_KEEP_PARAMS", "0") == "1"
+
+
+def _disable_reshard_after_forward(module: torch.nn.Module) -> int:
+    """Disable reshard_after_forward on every FSDP module under ``module``.
+
+    Args:
+        module (torch.nn.Module): Module whose FSDP submodules are switched.
+
+    Returns:
+        int: Number of FSDP modules that were switched.
+    """
+    n = 0
+    for sub in module.modules():
+        if isinstance(sub, FSDPModule):
+            sub.set_reshard_after_forward(False)
+            n += 1
+    return n
 
 
 def to_hf_key_list_wrapper(fn: Callable[[str], list[str]], convertor: Callable[[str], str]):
@@ -127,6 +155,15 @@ class BaseComposeModel(BaseModel):
             reshard_after_forward=fsdp_config.reshard_after_forward,
             offload_policy=CPUOffloadPolicy() if fsdp_config.cpu_offload else None,
         )
+
+        if _vit_keep_params_enabled():
+            _n_vit = _disable_reshard_after_forward(self.vision_tower)
+            _n_proj = _disable_reshard_after_forward(self.multi_modal_projector)
+            log_rank0.info(
+                f"XTUNER_VIT_KEEP_PARAMS=1: reshard_after_forward=False on "
+                f"vision({self.vision_tower.__class__.__name__}, {_n_vit} FSDP units) "
+                f"and projector({self.multi_modal_projector.__class__.__name__}, {_n_proj} FSDP unit(s))"
+            )
 
         if isinstance(self.vision_tower.blocks[0], FSDPModule):
             self.language_model.embed_tokens.set_modules_to_forward_prefetch(  # type: ignore
