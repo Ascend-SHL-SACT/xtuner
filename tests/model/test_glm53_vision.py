@@ -28,6 +28,7 @@ import os
 
 import pytest
 import torch
+import torch.nn.functional as F
 from torch.testing._internal.common_distributed import DistributedTestBase
 
 from xtuner.v1.model.compose.glm53 import (
@@ -35,6 +36,7 @@ from xtuner.v1.model.compose.glm53 import (
     Glm53VisionConfig,
     flatten_video_grid_thw,
 )
+from xtuner.v1.ops import act_fn
 from xtuner.v1.utils.test_utils import init_data_mesh
 
 
@@ -391,3 +393,49 @@ class TestGlm53VisionSequenceParallel(DistributedTestBase):
     @property
     def world_size(self) -> int:
         return 2
+
+
+class TestGlm53VisionFusedAct:
+    """Vision MLP 与 projector merger 的激活接线语义：NPU 条件走融合闭包，CPU 数值仍与手写链逐位一致。"""
+
+    def test_wires_fused_act_closure_when_npu(self, monkeypatch):
+        monkeypatch.setattr(act_fn, "_NPU_AVAILABLE", True)
+        monkeypatch.setattr(act_fn, "_GATED_ACT_FORCE_EAGER", False)
+        _, xt_vision, xt_projector = _build_models()
+        fused = "_fused_gated_clamped_silu.<locals>._act"
+        assert xt_vision.blocks[0].mlp.act_fn.__qualname__ == fused
+        assert xt_projector.merger.act_fn.__qualname__ == fused
+
+    def test_force_eager_keeps_plain_chain(self, monkeypatch):
+        monkeypatch.setattr(act_fn, "_NPU_AVAILABLE", True)
+        monkeypatch.setattr(act_fn, "_GATED_ACT_FORCE_EAGER", True)
+        _, xt_vision, xt_projector = _build_models()
+        assert xt_vision.blocks[0].mlp.act_fn.__qualname__ == "get_gated_act_fn.<locals>.<lambda>"
+        assert xt_projector.merger.act_fn.__qualname__ == "get_gated_act_fn.<locals>.<lambda>"
+
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+    def test_forward_matches_hand_expression_cpu(self, dtype):
+        _, xt_vision, xt_projector = _build_models(dtype)
+        grid_thw = torch.tensor([[1, 4, 4]])
+        patch_dim = IN_CHANNELS * TEMPORAL_PATCH_SIZE * PATCH_SIZE * PATCH_SIZE
+        pixel_values = torch.randn(16, patch_dim).to(dtype)
+        with torch.no_grad():
+            mlp = xt_vision.blocks[0].mlp
+            xi = torch.randn(8, mlp.gate_proj.in_features).to(dtype)
+            g, u = mlp.gate_proj(xi), mlp.up_proj(xi)
+            want_mlp = mlp.down_proj(
+                F.silu(g.clamp(max=mlp.swiglu_limit)) * u.clamp(min=-mlp.swiglu_limit, max=mlp.swiglu_limit)
+            )
+            assert torch.equal(mlp(xi), want_mlp)
+
+            x = xt_vision(pixel_values, grid_thw)
+            xm = xt_projector.downsample(x.view(-1, MERGE, MERGE, x.shape[-1]).permute(0, 3, 1, 2)).view(
+                -1, OUT_HIDDEN
+            )
+            merger = xt_projector.merger
+            h = merger.act1(merger.post_projection_norm(merger.proj(xm)))
+            g, u = merger.gate_proj(h), merger.up_proj(h)
+            want_merger = merger.down_proj(
+                F.silu(g.clamp(max=merger.swiglu_limit)) * u.clamp(min=-merger.swiglu_limit, max=merger.swiglu_limit)
+            )
+            assert torch.equal(merger(xm), want_merger)
