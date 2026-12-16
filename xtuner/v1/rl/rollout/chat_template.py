@@ -1,38 +1,112 @@
-import copy
 import json
+from errno import EEXIST, ENOTEMPTY
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 
 _RAW_ARGUMENTS_KEY = "__xtuner_raw_arguments__"
 
 
+def prepare_hf_model_with_chat_template(model_dir: str | Path, output_dir: str | Path, chat_template: str) -> Path:
+    """Use one explicit HF template for rollout, training tokenization and HF
+    export.
+
+    The caller supplies the template and a run-owned directory. Both the tokenizer and the engine can open the returned
+    directory without copying or modifying the model weights.
+    """
+    source = Path(model_dir).resolve(strict=True)
+    local_template = source / "chat_template.jinja"
+    tokenizer_config = json.loads((source / "tokenizer_config.json").read_text(encoding="utf-8"))
+    if not chat_template.strip():
+        raise ValueError("chat template is empty")
+    if (
+        local_template.is_file()
+        and local_template.read_text(encoding="utf-8") == chat_template
+        and tokenizer_config.get("chat_template", chat_template) == chat_template
+        and not (source / "chat_templates").is_dir()
+    ):
+        return source
+
+    target = Path(output_dir).absolute()
+    if target.is_symlink() or target.resolve().is_relative_to(source):
+        raise ValueError("chat template output must be separate from the source model")
+    tokenizer_config["chat_template"] = chat_template
+    excluded = {"chat_template.jinja", "chat_templates", "tokenizer_config.json"}
+    linked = [entry for entry in source.iterdir() if entry.name not in excluded]
+    if not target.exists():
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(prefix=".chat-template-", dir=target.parent) as staging:
+            overlay = Path(staging) / "model"
+            overlay.mkdir()
+            for entry in linked:
+                (overlay / entry.name).symlink_to(entry, target_is_directory=entry.is_dir())
+            (overlay / "chat_template.jinja").write_text(chat_template, encoding="utf-8")
+            (overlay / "tokenizer_config.json").write_text(
+                json.dumps(tokenizer_config, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+            )
+            try:
+                overlay.rename(target)
+            except OSError as error:
+                # 同一作业的两个进程可以同时准备模板，以先完成的目录为准。
+                if error.errno not in {EEXIST, ENOTEMPTY}:
+                    raise
+
+    if (
+        not target.is_dir()
+        or sorted(entry.name for entry in target.iterdir())
+        != sorted([entry.name for entry in linked] + ["chat_template.jinja", "tokenizer_config.json"])
+        or any(not (target / entry.name).is_symlink() or (target / entry.name).readlink() != entry for entry in linked)
+        or (target / "chat_template.jinja").read_text(encoding="utf-8") != chat_template
+        or json.loads((target / "tokenizer_config.json").read_text(encoding="utf-8")) != tokenizer_config
+    ):
+        raise ValueError(f"chat template directory already belongs to a different configuration: {target}")
+    return target
+
+
 def canonicalize_messages_for_chat_template(messages: list[dict]) -> list[dict]:
     """Render a copied, trace-store-only view of agent messages.
 
-    Some LLM tool-call messages are not directly accepted by Qwen-style
-    Jinja chat templates, but trace-store writes and reads both need a stable
-    prompt string key. This helper hardcodes the copied messages into a
-    template-renderable shape before ``apply_chat_template``. It must not
-    mutate model responses returned to the agent/client, nor the generated
-    token ids, labels, or raw rollout artifacts used for training.
+    Some LLM tool-call messages are not directly accepted by Qwen-style Jinja chat templates, but trace-store writes
+    and reads both need a stable prompt string key. This helper hardcodes the copied messages into a template-
+    renderable shape before ``apply_chat_template``. It must not mutate model responses returned to the agent/client,
+    nor the generated token ids, labels, or raw rollout artifacts used for training.
 
-    ``tool_calls[].function.arguments`` strings are parsed to dicts so the
-    template's ``tojson`` filter sees a real object.
+    ``tool_calls[].function.arguments`` strings are parsed to dicts so the template's ``tojson`` filter sees a real
+    object. ``None`` or missing ``content`` is normalized to ``""`` so templates whose fallback prints ``{{ content }}``
+    (e.g. GLM-5) do not render literal ``"None"`` when the backend returns ``content=None`` (such as thinking-only
+    max-token truncations or pure tool-call turns) while agent exporters omit null ``content``.
     """
-
-    messages = copy.deepcopy(messages)
-    for message in messages:
-        tool_calls = message.get("tool_calls")
-        if not isinstance(tool_calls, list):
+    # Copy-on-write equivalent of ``copy.deepcopy(messages)``:
+    # 1. Messages with non-null ``content`` and no ``tool_calls`` (e.g. user/tool turns carrying images) are untouched
+    #    and shared by reference.
+    # 2. Only mutated messages (and for ``tool_calls``, the 4-level path
+    #    ``messages -> message -> tool_calls -> tc -> function``) are shallow-cloned so the caller's input is never
+    #    mutated.
+    result = list(messages)
+    for idx, message in enumerate(result):
+        if not isinstance(message, dict):
             continue
-        for tool_call in tool_calls:
-            if not isinstance(tool_call, dict):
-                continue
-            function = tool_call.get("function")
-            if not isinstance(function, dict) or "arguments" not in function:
-                continue
-            function["arguments"] = canonicalize_tool_arguments(function["arguments"])
-    return messages
+        updates: dict[str, Any] = {}
+        if message.get("content") is None:
+            updates["content"] = ""
+        tool_calls = message.get("tool_calls")
+        if isinstance(tool_calls, list) and tool_calls:
+            updates["tool_calls"] = [
+                {
+                    **tc,
+                    "function": {
+                        **tc["function"],
+                        "arguments": canonicalize_tool_arguments(tc["function"]["arguments"]),
+                    },
+                }
+                if isinstance(tc, dict) and isinstance(tc.get("function"), dict) and "arguments" in tc["function"]
+                else tc
+                for tc in tool_calls
+            ]
+        if updates:
+            result[idx] = {**message, **updates}
+    return result
 
 
 def canonicalize_tool_arguments(arguments: Any) -> dict[str, Any]:

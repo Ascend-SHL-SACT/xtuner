@@ -1,5 +1,7 @@
 import asyncio
 import os
+import signal
+import threading
 from asyncio import AbstractEventLoop, Task
 from collections.abc import Awaitable, Iterable
 from typing import Any, Callable, Coroutine, List, Optional, TypeVar, cast
@@ -291,3 +293,193 @@ def asyncio_run(coro: Coroutine, loop: Optional[AbstractEventLoop] = None) -> An
         except Exception as exc:
             if os.getenv("XTUNER_ASYNCIO_DIAGNOSTICS"):
                 logger.warning(f"[AsyncioDiag] failed to stop asyncio diagnostics: {type(exc).__name__}: {exc}")
+
+
+async def finish_owned(task: asyncio.Future[T]) -> tuple[T | BaseException, asyncio.CancelledError | None]:
+    """等待独占Future真实终态，重复取消不会打断原执行。
+
+    返回的第一个值属于原执行（结果或异常），第二个值属于等待期间的调用方取消； 调用方须在完成其他收尾后统一处理二者，不能把延后取消误当作原执行失败。
+    """
+    deferred_cancel: asyncio.CancelledError | None = None
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError as exc:
+            if not task.cancelled():
+                deferred_cancel = deferred_cancel or exc
+        except BaseException:
+            break
+    try:
+        return task.result(), deferred_cancel
+    except BaseException as exc:
+        return exc, deferred_cancel
+
+
+async def cleanup_owned_task(task: asyncio.Task) -> BaseException | None:
+    """Cancel and collect an owned task, preserving cancellations it already
+    had."""
+    cancel_sent = not task.done() and task.cancelling() == 0 and task.cancel()
+    try:
+        await task
+    except BaseException as task_error:
+        if cancel_sent and isinstance(task_error, asyncio.CancelledError):
+            return None
+        return task_error
+    return None
+
+
+def find_error_original_task(task_error: BaseException | None, *, seen_by_caller: bool) -> BaseException | None:
+    """Keep control signals and errors not yet delivered to the execution
+    owner."""
+    if seen_by_caller and isinstance(task_error, Exception):
+        return None
+    return task_error
+
+
+def run_with_signals(coro: Coroutine[Any, Any, T]) -> T:
+    """Run the training owner to completion before the CLI can disconnect Ray.
+
+    Signal callbacks cancel only the main task, once. Cancelling every asyncio task would also cancel shielded
+    ObjectRef waiters and abandon remote finally.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        return asyncio.run(coro)
+
+    interrupted: int | None = None
+
+    async def run() -> T:
+        nonlocal interrupted
+        loop = asyncio.get_running_loop()
+        owner = asyncio.current_task()
+        assert owner is not None
+        previous = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+
+        def cancel(signum: int) -> None:
+            nonlocal interrupted
+            if interrupted is None:
+                interrupted = signum
+                owner.cancel()
+
+        for sig in previous:
+            loop.add_signal_handler(sig, cancel, sig)
+        try:
+            return await coro
+        finally:
+            for sig, handler in previous.items():
+                loop.remove_signal_handler(sig)
+                signal.signal(sig, handler)
+
+    try:
+        return asyncio.run(run())
+    except asyncio.CancelledError:
+        if interrupted is not None:
+            raise SystemExit(128 + interrupted) from None
+        raise
+
+
+def is_ray_task_canceled() -> bool:
+    """Safely query Ray CoreWorker's cancellation flag even when SIGINT is
+    ignored."""
+    try:
+        return bool(ray.get_runtime_context().is_canceled())
+    except (RuntimeError, AttributeError):
+        # Driver context, async actor, or Ray builds without is_canceled().
+        return False
+
+
+def run_ray_task_coroutine(
+    coro_fn: Callable[[], Awaitable[T]],
+    *,
+    poll_interval_s: float = 0.5,
+) -> T:
+    """Run an async coroutine inside a synchronous ``@ray.remote`` task with
+    ``SIG_IGN``-safe, single-shot cooperative cancellation.
+
+    Guarantees:
+    1. Works even when Ray workers inherit ``SIGINT=SIG_IGN`` (e.g. ``ray start ... &``).
+    2. Catches pre-entry cancellation races (arrived during Ray arg unpickling) via
+       ``is_ray_task_canceled()``.
+    3. Cancels the root asyncio task at most once so duplicate ``SIGINT`` signals or polls
+       never interrupt async ``__aexit__`` / ``finally`` cleanup (e.g. sandbox deletion).
+    4. Restores the worker's original ``SIGINT`` disposition on exit and raises
+       ``KeyboardInterrupt`` when canceled so Ray reports exact
+       ``RayTaskError(TaskCancelledError(task_id=...))``.
+    """
+    if poll_interval_s <= 0:
+        raise ValueError("poll_interval_s must be positive")
+    # Cancelled while queued or unpickling: fail before building an event loop.
+    if is_ray_task_canceled():
+        raise KeyboardInterrupt()
+
+    cancel_requested = False
+    active_loop: AbstractEventLoop | None = None
+    active_task: Task[Any] | None = None
+
+    def request_cancel() -> None:
+        nonlocal cancel_requested
+        if cancel_requested:
+            # Single-shot guard: never double-cancel while async cleanup runs.
+            return
+        cancel_requested = True
+        if (
+            active_loop is not None
+            and not active_loop.is_closed()
+            and active_task is not None
+            and not active_task.done()
+        ):
+            active_loop.call_soon_threadsafe(active_task.cancel)
+
+    def on_sigint(signum: int, frame: Any) -> None:
+        request_cancel()
+
+    async def runner() -> T:
+        nonlocal active_loop, active_task, cancel_requested
+        loop = asyncio.get_running_loop()
+        task = asyncio.current_task()
+        active_loop = loop
+        active_task = task
+
+        # Close the window between signal install and loop start, plus pre-entry
+        # cancellation that arrived during unpickling while SIGINT was SIG_IGN.
+        if cancel_requested or is_ray_task_canceled():
+            cancel_requested = True
+            raise asyncio.CancelledError()
+
+        wakeup: asyncio.TimerHandle | None = None
+
+        def wake() -> None:
+            nonlocal wakeup
+            if cancel_requested:
+                return
+            if is_ray_task_canceled():
+                request_cancel()
+                return
+            # Periodic select wakeup also services Python SIGINT checks.
+            wakeup = loop.call_later(poll_interval_s, wake)
+
+        wake()
+        try:
+            return await coro_fn()
+        finally:
+            if wakeup is not None:
+                wakeup.cancel()
+
+    is_main = threading.current_thread() is threading.main_thread()
+    prev_sigint: Any = None
+    if is_main:
+        prev_sigint = signal.getsignal(signal.SIGINT)
+        # Always install our single-shot handler (replaces both SIG_IGN and
+        # default_int_handler so asyncio.Runner._on_sigint cannot overwrite it
+        # or kill cleanup on a second SIGINT).
+        signal.signal(signal.SIGINT, on_sigint)
+    try:
+        return asyncio.run(runner())
+    except asyncio.CancelledError:
+        if cancel_requested or is_ray_task_canceled():
+            # Ray's synchronous worker translates KeyboardInterrupt + is_canceled
+            # into RayTaskError(TaskCancelledError(task_id=ref.task_id())).
+            raise KeyboardInterrupt() from None
+        raise
+    finally:
+        if prev_sigint is not None:
+            signal.signal(signal.SIGINT, prev_sigint)

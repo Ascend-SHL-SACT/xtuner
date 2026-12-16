@@ -1,4 +1,5 @@
 import atexit
+import os
 import signal
 import subprocess
 from collections.abc import Iterable
@@ -7,6 +8,7 @@ from typing import TYPE_CHECKING, Optional, cast
 import ray
 from ray import ObjectRef
 
+from xtuner.v1.data_proto.rl_data import MM_PIXEL_FIELDS, RolloutState
 from xtuner.v1.utils.logger import get_logger
 
 from .misc import find_free_ports
@@ -114,6 +116,17 @@ def free_object_refs(refs: ObjectRef | Iterable[ObjectRef]) -> None:
         ray.internal.free(valid_refs, local_only=False)
 
 
+def put_to_ray(data: RolloutState) -> RolloutState:
+    """Move multimodal pixel arrays in ``data.mm_info`` into the Ray object
+    store."""
+    if data.mm_info is not None:
+        for name in MM_PIXEL_FIELDS:
+            value = data.mm_info.get(name, None)
+            if value is not None and not isinstance(value, ray.ObjectRef):
+                data.mm_info[name] = ray.put(value)
+    return data
+
+
 def close_ray():
     """Clean up the ray resource."""
     # 1. Shutdown ray if initialized
@@ -136,10 +149,11 @@ def close_ray():
 def register_cleanup():
     """Register cleanup handlers for Ray on exit and signals."""
     _cleaned = False
+    owner_pid = os.getpid()
 
     def cleanup_once():
         nonlocal _cleaned
-        if not _cleaned:
+        if os.getpid() == owner_pid and not _cleaned:
             _cleaned = True
             close_ray()
 

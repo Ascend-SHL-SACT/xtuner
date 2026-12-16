@@ -352,8 +352,9 @@ class LMDeployWorker(RolloutWorker):
         url = f"{self.server_url}/{self.endpoints['sleep']}"
         headers = {"Content-Type": "application/json", "Authorization": f"Bearer {self.api_keys}"}
         data = {"level": level}
-        response = requests.post(url, headers=headers, params=data, timeout=600)
-        assert response.status_code == 200, response.status_code
+        response = requests.post(url, headers=headers, params=data, timeout=600, allow_redirects=False)
+        if response.status_code != 200:
+            raise RuntimeError(f"LMDeploy offload failed: HTTP {response.status_code}")
         return response.text
 
     def _wake_up(self, tags: List[str] | None = None):
@@ -369,8 +370,9 @@ class LMDeployWorker(RolloutWorker):
         url = f"{self.server_url}/{self.endpoints['wake_up']}"
         headers = {"Content-Type": "application/json", "Authorization": f"Bearer {self.api_keys}"}
         data = {"tags": tags}
-        response = requests.post(url, headers=headers, params=data, timeout=600)
-        assert response.status_code == 200, response.status_code
+        response = requests.post(url, headers=headers, params=data, timeout=600, allow_redirects=False)
+        if response.status_code != 200:
+            raise RuntimeError(f"LMDeploy onload failed: HTTP {response.status_code}")
         return response.text
 
     def _request_server_terminate(self) -> bool:
@@ -469,6 +471,9 @@ class LMDeployWorker(RolloutWorker):
             extra_engine_config["max_prefill_token_num"] = self.config.max_prefill_token_num
         if backend == "pytorch" and self.config.enable_prefix_caching:
             extra_engine_config["enable_prefix_caching"] = True
+        if backend == "pytorch" and "language_model_only" in lmdeploy_config_kwargs:
+            # serve(**kwargs) 不认识该键，必须传入 PytorchEngineConfig 才能跳过视觉塔加载。
+            extra_engine_config["language_model_only"] = lmdeploy_config_kwargs.pop("language_model_only")
         if backend == "pytorch":
             extra_engine_config.update(_build_ssm_prefix_cache_engine_config(self.config, PytorchEngineConfig))
 

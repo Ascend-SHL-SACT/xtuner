@@ -6,7 +6,7 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, InstanceOf, model_validator
 
 from transformers import PreTrainedTokenizer, PreTrainedTokenizerFast
 from xtuner.v1.data_proto.rl_data import Status
@@ -26,7 +26,7 @@ from .produce_utils import (
     _TaskRunner,
     _TaskSamplerView,
     allocate_task_batch_sizes,
-    check_timeout_training_rerollout,
+    check_expired_rerollout,
     get_pending_task_counts,
     manager_state_path,
     refresh_for_all_tasks,
@@ -91,15 +91,16 @@ class TaskSpecConfig(BaseModel):
 
     task_name: str
     weight: float = Field(default=1.0, ge=0.0)
-    agent_loop_config: AgentLoopConfig
+    # Preserve the concrete config; generic revalidation would erase Runner fields.
+    agent_loop_config: InstanceOf[AgentLoopConfig[Any]]
     judger_config: JudgerConfig | ComposedJudgerConfig | None = None
     is_valid_sample_fn: IsValidSampleFn | None = None
     produce_strategy_config: ProduceStrategyConfig = SyncProduceStrategyConfig()
     sampler_config: SamplerConfig
 
     @model_validator(mode="after")
-    def _check_timeout_training_rerollout(self) -> TaskSpecConfig:
-        check_timeout_training_rerollout(self.agent_loop_config, self.produce_strategy_config)
+    def _check_expired_rerollout(self) -> TaskSpecConfig:
+        check_expired_rerollout(self.agent_loop_config, self.produce_strategy_config)
         return self
 
 
@@ -146,6 +147,7 @@ class AgentLoopManagerConfig(BaseModel):
         rollout_teacher_scorer_config: RolloutTeacherScorerConfig | None = None,
         *,
         cross_weight_update_rollout: CrossWeightUpdateRolloutConfig | None = None,
+        enable_return_routed_experts: bool = False,
     ) -> AgentLoopManager:
         tasks = self.tasks if isinstance(self.tasks, list) else [self.tasks]
         if not tasks:
@@ -164,11 +166,13 @@ class AgentLoopManagerConfig(BaseModel):
                 logger=logger,
                 is_valid_sample_fn=task_cfg.is_valid_sample_fn,
                 rollout_teacher_scorer_config=rollout_teacher_scorer_config,
+                require_routed_experts=enable_return_routed_experts,
             )
             produce_strategy = task_cfg.produce_strategy_config.build(
                 sync_weights_interval=sync_weights_interval,
-                rollout_controller=rollout_controller,
-                retain_live_tasks=cross_weight_update_rollout is not None,
+                retain_live_tasks=(
+                    cross_weight_update_rollout is not None and task_cfg.agent_loop_config.requires_rollout_proxy
+                ),
             )
             sampler = task_cfg.sampler_config.build(tokenizer=tokenizer, replay_buffer=replay_buffer)
             task_runners.append(
@@ -241,6 +245,7 @@ class AgentLoopManager:
         train_step: int,
         *,
         model_step: int,
+        abort_on_pause: bool = False,
     ) -> ProduceBatchResult:
         # 生产入 buffer -> 安全暂停 rollout -> 取非空训练 batch；live Agent 可跨权重更新继续执行。
         if batch_size <= 0:
@@ -295,14 +300,25 @@ class AgentLoopManager:
         )
         progress.add_produce_time(time.perf_counter() - produce_start)
 
-        await self._rollout_controller.pause_generation.remote()  # type: ignore[attr-defined]
-
-        # Delegate the retain/legacy difference to the strategy: legacy drains, turn mode claims the results that
-        # completed during gate drain. Turn-mode live futures stay in the original PendingTasks, never ABORTED.
         pause_time_s = 0.0
-        for task in self.task_runners:
-            produce_strategy = cast(ProduceStrategy, task.produce_strategy)
-            pause_time_s += await produce_strategy.pause_produce(contexts[task.task_name])
+        if abort_on_pause:
+            # Final rollout window with no further rollout/eval: close gates, abort in-flight generation,
+            # and cancel/clean up remaining oversampled tasks immediately instead of draining or holding
+            # their sandboxes through final training.
+            await self._rollout_controller.abort_for_close.remote()  # type: ignore[attr-defined]
+            pause_start = time.perf_counter()
+            await self.close()
+            pause_time_s = time.perf_counter() - pause_start
+        else:
+            await self._rollout_controller.pause_generation.remote()  # type: ignore[attr-defined]
+
+            # Delegate the retain/legacy difference to the strategy: legacy drains, turn mode claims the results that
+            # completed during gate drain. Turn-mode live futures stay in the original PendingTasks, never ABORTED.
+            for task in self.task_runners:
+                produce_strategy = cast(ProduceStrategy, task.produce_strategy)
+                pause_time_s += await produce_strategy.pause_produce(
+                    contexts[task.task_name], fail_on_timeout=self.cross_weight_update_rollout is not None
+                )
         result = await take_train_batch(
             task_runners=self.task_runners,
             replay_buffer=self.replay_buffer,
@@ -398,10 +414,6 @@ class AgentLoopManager:
         for task in self.task_runners:
             task.sampler.resume(task_checkpoint_path(checkpoint_path, task.task_name))
 
-        if self.cross_weight_update_rollout is not None and not manager_state["replay_buffer_saved"]:
-            raise RuntimeError(
-                "Cross-weight-update rollout requires a persisted replay buffer to restore completed groups"
-            )
         if manager_state["replay_buffer_saved"]:
             # replay buffer 恢复是 async I/O，不能在已有 event loop 中再次嵌套 asyncio_run。
             await self.replay_buffer.resume(checkpoint_path)

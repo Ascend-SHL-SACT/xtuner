@@ -200,6 +200,8 @@ class TrainBatchAttr(TypedDict):
     use_3d_position_ids: bool
     pack_loss_keys: list[str]
     has_routed_experts: bool
+    # Pre-IS trial totals in global rollout item order, only for sample reduction.
+    trial_supervised_tokens: NotRequired[list[int]]
 
 
 class WorkerTrainLogItem(TypedDict, total=False):
@@ -209,6 +211,9 @@ class WorkerTrainLogItem(TypedDict, total=False):
     mtp_grad_parameter_coverage: float
     max_memory: float
     reserved_memory: float
+    cuda_used: float
+    cuda_free: float
+    cuda_total: float
 
 
 class WorkerLogItem(TypedDict):
@@ -481,8 +486,16 @@ class TrainingWorker(SingleAcceleratorWorker):
         """Save every configured role in Hugging Face format under
         ``hf_dir``."""
         hf_path = Path(hf_dir)
-        for name, role in self._roles().items():
-            role.save_hf(hf_path / name, save_dtype)
+        model_role = self._resident_model_role()
+        optimizer_role = self._resident_optimizer_role()
+        try:
+            for name, role in self._roles().items():
+                # Export needs only one model, not optimizer state. Offload the
+                # previous role before loading the next full model.
+                self.set_residency(name, None)
+                role.save_hf(hf_path / name, save_dtype)
+        finally:
+            self.set_residency(model_role, optimizer_role)
 
     @ray_method
     def suspend_train_nccl_process_groups(self) -> dict[str, object]:
@@ -573,6 +586,7 @@ class TrainingWorker(SingleAcceleratorWorker):
         self.set_residency(None, self._resident_optimizer_role())
         DEVICE_MODULE.empty_cache()
         self._clear_cublas_workspaces()
+        self.actor.log_gpu_memory("training offload complete")
 
     @ray_method
     def offload_optimizer(self):

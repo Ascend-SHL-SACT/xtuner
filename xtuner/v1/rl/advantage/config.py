@@ -34,7 +34,11 @@ class GAEAdvantageConfig(BaseAdvantageConfig):
         Literal["segment", "session"],
         Parameter(
             group=advantage_group,
-            help="Place one reward per sample, or one reward on the last action of a session.",
+            help=(
+                "Place one reward per sample, or one reward on the last action of a session "
+                "(requires upstream callers to provide non-branching, chronologically indexed "
+                "linear segments per session_id)."
+            ),
         ),
     ] = "segment"
     normalize_actor_advantage: Annotated[
@@ -51,8 +55,6 @@ class GAEAdvantageConfig(BaseAdvantageConfig):
             value = getattr(self, name)
             if not 0.0 <= value <= 1.0:
                 raise ValueError(f"{name} must be in [0, 1], got {value}.")
-        if self.reward_scope not in ("segment", "session"):
-            raise ValueError(f"reward_scope must be 'segment' or 'session', got {self.reward_scope!r}.")
         return self
 
     def build(self) -> TokenAdvantageEstimator:
@@ -78,10 +80,14 @@ class DecoupledGAEAdvantageConfig(BaseAdvantageConfig):
     """
 
     reward_scope: Annotated[
-        Literal["segment"],
+        Literal["segment", "session"],
         Parameter(
             group=advantage_group,
-            help="Place one reward per sample. Session scope is not supported for decoupled GAE currently.",
+            help=(
+                "Place one reward per sample, or one reward on the last action of a session "
+                "(requires upstream callers to provide non-branching, chronologically indexed "
+                "linear segments per session_id)."
+            ),
         ),
     ] = "segment"
     normalize_actor_advantage: Annotated[
@@ -138,6 +144,7 @@ class DecoupledGAEAdvantageConfig(BaseAdvantageConfig):
         from xtuner.v1.rl.advantage.gae import DecoupledGAEEstimator
 
         return DecoupledGAEEstimator(
+            reward_scope=self.reward_scope,
             normalize_actor_advantage=self.normalize_actor_advantage,
             actor_gamma=self.actor_gamma,
             actor_lambda=self.actor_lambda,
@@ -154,17 +161,22 @@ class GRPOAdvantageConfig(BaseAdvantageConfig):
 
     Attributes:
         eps (float): Small constant for numerical stability. Default 1e-8.
+        normalize_by_std (bool): Divide centered rewards by the group standard deviation plus eps. Default True.
     """
 
     eps: Annotated[
         float,
         Parameter(group=advantage_group, help="Small constant for numerical stability."),
     ] = 1e-8
+    normalize_by_std: Annotated[
+        bool,
+        Parameter(group=advantage_group, help="Divide centered rewards by the group standard deviation plus eps."),
+    ] = True
 
     def build(self) -> AdvantageEstimator:
         from xtuner.v1.rl.advantage.grpo import GRPOEstimator
 
-        return GRPOEstimator(eps=self.eps)
+        return GRPOEstimator(eps=self.eps, normalize_by_std=self.normalize_by_std)
 
 
 class DrGRPOAdvantageConfig(BaseAdvantageConfig):

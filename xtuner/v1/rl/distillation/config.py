@@ -21,7 +21,6 @@ if TYPE_CHECKING:
 
 def validate_opd_sample_params(sample_params: SampleParams) -> None:
     """Validate Student sampling required by sampled-token PG-OPD."""
-
     identity_sampling_params: dict[str, Any] = {
         "temperature": 1.0,
         "top_p": 1.0,
@@ -90,6 +89,24 @@ class TrainTeacherConfig(BaseModel):
     model_path: str | Path
     model_cfg: TransformerConfig | BaseComposeConfig
     fsdp_cfg: FSDPConfig | None = None
+    residency: Literal["cpu", "disk"] = "cpu"
+
+    @model_validator(mode="after")
+    def enforce_frozen_fsdp_config(self) -> TrainTeacherConfig:
+        # Teachers built on the train engine are always frozen: default FSDPConfig
+        # disables recompute and cpu_offload, and requires_grad is forced to False.
+        # Disk-resident Teachers also drop cpu_offload so weights go straight to GPU.
+        if self.fsdp_cfg is None:
+            self.fsdp_cfg = FSDPConfig(recompute_ratio=0, cpu_offload=False, requires_grad=False)
+            return self
+        updates: dict[str, bool] = {}
+        if self.fsdp_cfg.requires_grad:
+            updates["requires_grad"] = False
+        if self.residency == "disk" and self.fsdp_cfg.cpu_offload:
+            updates["cpu_offload"] = False
+        if updates:
+            self.fsdp_cfg = self.fsdp_cfg.model_copy(update=updates)
+        return self
 
 
 TeacherConfig = RolloutTeacherConfig | TrainTeacherConfig
@@ -140,10 +157,10 @@ class RolloutTeacherScorerConfig(BaseModel):
             raise ValueError(f"data_source_teacher_map references unknown teachers: {sorted(unknown_teachers)}")
         return self
 
-    def build(self, *, defers_to_filter: bool) -> RolloutTeacherScorer:
+    def build(self, *, defers_to_filter: bool, image_token_id: int | None = None) -> RolloutTeacherScorer:
         from .rollout_teacher_manager import RolloutTeacherScorer
 
-        return RolloutTeacherScorer.from_config(self, defers_to_filter=defers_to_filter)
+        return RolloutTeacherScorer.from_config(self, defers_to_filter=defers_to_filter, image_token_id=image_token_id)
 
 
 class TrainTeacherManagerConfig(BaseModel):
@@ -154,6 +171,7 @@ class TrainTeacherManagerConfig(BaseModel):
     teachers: list[TrainTeacherConfig] = Field(min_length=1)
     data_source_teacher_map: dict[str, str] = Field(min_length=1)
     target_config: TeacherTargetConfig
+    prefetch: bool = True
 
     @model_validator(mode="after")
     def validate_config(self) -> TrainTeacherManagerConfig:
@@ -188,6 +206,7 @@ class DistillationConfig(BaseModel):
     loss_config: DistillationLossConfig
     teachers: list[TeacherConfig] = Field(min_length=1)
     data_source_teacher_map: dict[str, str] = Field(min_length=1)
+    train_teacher_prefetch: bool = True
     _teacher_index_by_data_source: dict[str, int] = PrivateAttr(default_factory=dict)
 
     @model_validator(mode="after")
@@ -249,6 +268,7 @@ class DistillationConfig(BaseModel):
             teachers=list(self.train_teachers),
             data_source_teacher_map=dict(self.data_source_teacher_map),
             target_config=self.teacher_target_config,
+            prefetch=self.train_teacher_prefetch,
         )
 
     def validate_student_model(self, student_model_cfg: TransformerConfig | BaseComposeConfig) -> None:
@@ -276,7 +296,6 @@ class DistillationConfig(BaseModel):
     def validate_trainer(self, trainer_cfg: BaseRLTrainerConfig) -> None:
         """Validate contracts that span the distillation and trainer
         configs."""
-
         if trainer_cfg.train_worker_cfg.loss_cfg != self.loss_config:
             raise ValueError("train_worker_cfg.loss_cfg must be distillation_config.loss_config")
 

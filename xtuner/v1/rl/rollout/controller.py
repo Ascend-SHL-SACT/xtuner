@@ -2,7 +2,6 @@ import asyncio
 from dataclasses import dataclass
 from time import monotonic
 from typing import Any, Callable, TypeAlias, cast
-from uuid import uuid4
 
 import ray
 from ray.actor import ActorProxy
@@ -15,13 +14,16 @@ from xtuner.v1.rl.weight_update.data import RolloutWeightUpdateTarget
 from xtuner.v1.utils import XTUNER_DETERMINISTIC, get_logger
 
 from .constants import ROLLOUT_RAY_GENERATE_MAX_CONCURRENCY
-from .cross_weight_update_rollout import CrossWeightUpdateRolloutConfig, RequestBarrier
+from .cross_weight_update_rollout import CrossWeightUpdateRolloutConfig, RequestBarrier, RequestBarrierPhase
 from .health_manager import ROLLOUT_RAY_GET_TIMEOUT, RolloutHealthManager
 from .proxy_manager import RolloutProxyManager
+from .request_gate import ModelSettlementError, SessionSettlementTimeoutError
 from .rollout_topology import RolloutTopology
-from .utils import SessionRouter
+from .utils import SessionRouter, routing_key_for
 from .worker import (
     ROLLOUT_CONCURRENCY_GROUP_GENERATE,
+    ROLLOUT_CONCURRENCY_GROUP_SESSION_SETTLE,
+    ROLLOUT_CONTROLLER_CONCURRENCY_GROUPS,
     RolloutConfig,
     get_rollout_worker_base_cls,
 )
@@ -149,8 +151,8 @@ class RolloutController:
             )
             rollout_state.sample_params = sample_params
 
-        session_id = rollout_state.session_id if rollout_state.session_id is not None else uuid4().int
-        worker = await self.router.get_worker(session_id)
+        session_id = rollout_state.session_id
+        worker = await self.router.get_worker(routing_key_for(rollout_state))
         if worker is None:
             rollout_state.status = Status.FAILED
             rollout_state.error_msg = "No active rollout worker available."
@@ -204,6 +206,68 @@ class RolloutController:
         if failures:
             raise RuntimeError(f"Unsettled requests stop this run: {failures}")
 
+    def abort_workers(self) -> None:
+        """Repeat backend abort without re-entering the request barrier."""
+        if self.config.cross_weight_update_rollout is not None:
+            barrier = self._require_request_barrier("paused")
+            self._run_on_barrier_workers(barrier, "pause_generation")
+            return
+        self._broadcast_to_workers("pause_generation", WorkerLifecycleState.ACTIVE)
+
+    def abort_for_close(self) -> None:
+        """Close request gates and abort active backend generation without
+        draining in-flight requests.
+
+        Idempotent: used both to end the final rollout window before colocate
+        offload (avoiding draining oversampled agent requests that will not be
+        consumed) and on trainer shutdown/cancellation so ``AgentLoopManager.close()``
+        and ``finish_agent_session()`` return promptly.
+        """
+        self.health_manager.pause()
+        settings = self.config.cross_weight_update_rollout
+        if settings is None:
+            self._broadcast_to_workers("pause_generation", WorkerLifecycleState.ACTIVE, timeout=30.0)
+            return
+
+        servers: list[Any] = []
+        gate_error: Exception | None = None
+        entrypoints = [worker for worker in self.registry.all_workers() if worker.is_request_entrypoint]
+        if entrypoints:
+            try:
+                servers = ray.get(
+                    [worker.actor.get_session_server.remote() for worker in entrypoints],  # type: ignore[attr-defined]
+                    timeout=settings.freeze_timeout,
+                )
+                close_refs = [server.close_requests.remote() for server in servers if server is not None]
+                if close_refs:
+                    ray.get(close_refs, timeout=settings.freeze_timeout)
+            except Exception as exc:
+                gate_error = exc
+                self.logger.exception("Failed to close SessionServer request gates during shutdown abort.")
+
+        barrier = self._request_state.barrier
+        if barrier is None or barrier.phase not in ("paused", "offloading", "offloaded"):
+            results = self._broadcast_to_workers("pause_generation", WorkerLifecycleState.ACTIVE, timeout=30.0)
+            if any(result is False for result in results):
+                raise RuntimeError("Backend abort failed during rollout shutdown")
+            # Only a successfully closed gate cohort may publish the paused barrier; a failed close
+            # must stay unbarriered so the next abort_for_close() retries instead of trusting it.
+            if gate_error is None:
+                if barrier is None:
+                    state = self._request_state
+                    state.epoch += 1
+                    state.barrier = RequestBarrier(
+                        state.epoch,
+                        self.registry.all_workers(),
+                        tuple(server for server in servers if server is not None),
+                        phase="paused",
+                    )
+                elif barrier.phase == "sealing":
+                    barrier.phase = "paused"
+
+        if gate_error is not None:
+            raise gate_error
+
     def pause_generation(self) -> None:
         """Pause rollout, settling admitted requests before the backend
         pauses."""
@@ -238,6 +302,8 @@ class RolloutController:
             if settings is not None:
                 raise RuntimeError("Backend pause failed under request barrier")
             self.logger.warning(f"Abort request failed: worker_urls={failed_worker_urls}")
+        if settings is not None:
+            self._require_request_barrier("sealing").phase = "paused"
 
     async def shutdown_inactive_workers(self):
         """Shut down failed groups so training can reuse shared rollout
@@ -292,17 +358,93 @@ class RolloutController:
         self.health_manager.resume()
 
     def offload(self):
-        self._broadcast_to_workers("offload", WorkerLifecycleState.ACTIVE)
+        settings = self.config.cross_weight_update_rollout
+        if settings is None:
+            self._broadcast_to_workers("offload", WorkerLifecycleState.ACTIVE)
+            return
+
+        barrier = self._require_request_barrier("paused")
+        # 任一 offload RPC 失败时保留密封，所有后端成功后才确认待结算请求。
+        barrier.phase = "offloading"
+        self._run_on_barrier_workers(barrier, "offload")
+        if barrier.pending_backend:
+            ray.get(
+                [server.confirm_offload.remote(barrier.epoch) for server in barrier.servers],
+                timeout=settings.freeze_timeout,
+            )
+            barrier.pending_backend = False
+        barrier.phase = "offloaded"
 
     def onload(self):
-        self._broadcast_to_workers("onload_weights", WorkerLifecycleState.ACTIVE)
-        self._broadcast_to_workers("onload_kvcache", WorkerLifecycleState.ACTIVE)
+        self.onload_weights()
+        self.onload_kvcache()
 
     def onload_weights(self, target_state: WorkerLifecycleState = WorkerLifecycleState.ACTIVE):
-        self._broadcast_to_workers("onload_weights", target_state)
+        self._onload_barrier_workers("onload_weights", target_state, "offloaded", "weights_loaded")
 
     def onload_kvcache(self, target_state: WorkerLifecycleState = WorkerLifecycleState.ACTIVE):
-        self._broadcast_to_workers("onload_kvcache", target_state)
+        self._onload_barrier_workers("onload_kvcache", target_state, "weights_loaded", "ready")
+
+    def _onload_barrier_workers(
+        self,
+        method: str,
+        target_state: WorkerLifecycleState,
+        expected: RequestBarrierPhase,
+        next_phase: RequestBarrierPhase,
+    ) -> None:
+        if self.config.cross_weight_update_rollout is None:
+            self._broadcast_to_workers(method, target_state)
+            return
+        if target_state is not WorkerLifecycleState.ACTIVE:
+            raise RuntimeError("A request barrier can only onload its fixed active worker cohort")
+        barrier = self._require_request_barrier(expected)
+        self._run_on_barrier_workers(barrier, method)
+        barrier.phase = next_phase
+
+    def _run_on_barrier_workers(self, barrier: RequestBarrier, method: str) -> None:
+        results = ray.get(
+            [getattr(worker.actor, method).remote() for worker in barrier.workers],
+            timeout=ROLLOUT_RAY_GET_TIMEOUT,
+        )
+        self._check_barrier_workers(barrier)
+        if any(result is False for result in results):
+            raise RuntimeError(f"Backend {method} failed under request barrier")
+
+    @ray.method(concurrency_group=ROLLOUT_CONCURRENCY_GROUP_SESSION_SETTLE)
+    async def finish_agent_session(self, session_id: str, timeout: float) -> None:
+        """Retire routing, then drain the original leases on every
+        SessionServer.
+
+        A pending or timed-out session prevents grading and ends only the current Attempt; non-settlement errors
+        propagate immediately.
+        """
+
+        async def _finish_one(server: Any) -> ModelSettlementError | None:
+            try:
+                await server.finish_agent_session.remote(session_id, timeout)
+            except ModelSettlementError as exc:
+                return exc
+            return None
+
+        try:
+            async with asyncio.timeout(timeout) as scope:
+                self.retire_route_sessions([session_id])
+                entrypoints = [worker for worker in self.registry.all_workers() if worker.is_request_entrypoint]
+                servers = await asyncio.gather(
+                    *(worker.actor.get_session_server.remote() for worker in entrypoints)  # type: ignore[attr-defined]
+                )
+                if not servers or any(server is None for server in servers):
+                    raise RuntimeError("MODEL_UNSETTLED: no SessionServer can certify this session")
+                # 仅收集 ModelSettlementError，非结算硬错误由 gather 立即中断上抛，避免被慢入口超时掩盖。
+                settlement_errors = [
+                    error for error in await asyncio.gather(*(_finish_one(server) for server in servers)) if error
+                ]
+                if settlement_errors:
+                    raise settlement_errors[0]
+        except TimeoutError:
+            if not scope.expired():
+                raise
+            raise SessionSettlementTimeoutError(f"MODEL_UNSETTLED: session {session_id} did not drain") from None
 
     def retire_route_sessions(self, session_ids: list[str]) -> None:
         """Retire finished Agent sessions so a late retry cannot start a second
@@ -314,40 +456,63 @@ class RolloutController:
         """Shut down all rollout workers tracked by the controller."""
         self.health_manager.stop()
         try:
-            actors = self.registry.all_actors()
-            ray.get(
-                [actor.shutdown.remote(stop_session_server=True) for actor in actors],  # type: ignore[attr-defined]
-                timeout=ROLLOUT_RAY_GET_TIMEOUT,
-            )
+            workers = self.registry.all_workers()
+            refs = [
+                worker.actor.shutdown.remote(stop_session_server=True)  # type: ignore[attr-defined]
+                for worker in workers
+            ]
+            # 节点可能先于 driver 收到 SIGTERM：先并行发出关闭，再逐个收集回执，
+            # 已死 worker 只记录日志，不阻断其余 worker 与 proxy 路由的释放。
+            deadline = monotonic() + ROLLOUT_RAY_GET_TIMEOUT
+            for worker, ref in zip(workers, refs):
+                try:
+                    ray.get(ref, timeout=max(0.0, deadline - monotonic()))
+                except ray.exceptions.RayActorError as exc:
+                    self.logger.warning(f"Rollout worker rank={worker.rank} is already dead during shutdown: {exc}")
         finally:
             if self.proxy_manager is not None:
                 self.proxy_manager.close()
 
     def _seal_and_drain_requests(self, settings: CrossWeightUpdateRolloutConfig) -> None:
-        workers = self.registry.active_entrypoints()
+        workers = self.registry.all_workers()
+        if any(not worker.is_active() for worker in workers):
+            raise RuntimeError("Every rollout worker must be active under a fixed request barrier")
+        entrypoints = [worker for worker in workers if worker.is_request_entrypoint]
         servers = ray.get(
-            [worker.actor.get_session_server.remote() for worker in workers],  # type: ignore[attr-defined]
+            [worker.actor.get_session_server.remote() for worker in entrypoints],  # type: ignore[attr-defined]
             timeout=settings.freeze_timeout,
         )
         if not servers or any(server is None for server in servers):
             raise RuntimeError("Every fixed entrypoint must own a SessionServer")
         state = self._request_state
         state.epoch += 1
-        barrier = RequestBarrier(state.epoch, tuple(str(worker.session_url) for worker in workers), tuple(servers))
+        barrier = RequestBarrier(state.epoch, workers, tuple(servers))
         state.barrier = barrier
         # TODO(timeout-reconciliation): seal/drain ray.get timeouts abort the run even though the RPCs may still
         # complete, and a seal may already cover only part of the entrypoints. Record per-entrypoint stage state, keep
         # waiting or retry from that state within the same barrier, and reserve hard failure for confirmed
         # unsettled/backend errors. (PR #2297 review.)
-        # 所有入口先 seal 再 drain；已准入请求结算完成后，才允许暂停 backend 和切换权重。
+        # 所有入口先 seal 再 drain，收到本地结算回执后才暂停后端。
         ray.get(
             [server.seal_requests.remote(barrier.epoch) for server in barrier.servers],
             timeout=settings.freeze_timeout,
         )
-        ray.get(
+        drained = ray.get(
             [server.drain_requests.remote(settings.drain_timeout) for server in barrier.servers],
             timeout=settings.drain_timeout + settings.freeze_timeout,
         )
+        barrier.pending_backend = any(status["pending_backend"] for status in drained)
+
+    def _check_barrier_workers(self, barrier: RequestBarrier) -> None:
+        if self.registry.all_workers() != barrier.workers:
+            raise RuntimeError("Fixed rollout topology changed under barrier")
+
+    def _require_request_barrier(self, phase: RequestBarrierPhase) -> RequestBarrier:
+        barrier = self._request_state.barrier
+        if barrier is None or barrier.phase != phase:
+            raise RuntimeError(f"Request barrier must be {phase} before this operation")
+        self._check_barrier_workers(barrier)
+        return barrier
 
     def _resume_with_request_barrier(self, model_step: int) -> None:
         if model_step is None:
@@ -359,9 +524,15 @@ class RolloutController:
             if model_step != state.published_model_step:
                 raise RuntimeError("A different model version requires a pause barrier")
             return
-        endpoints = tuple(worker.session_url for worker in self.registry.active_entrypoints())
-        if endpoints != barrier.endpoints:
-            raise RuntimeError("Fixed rollout topology changed under barrier")
+        self._check_barrier_workers(barrier)
+        # Initial or same-version publication may resume an untouched backend.
+        # A timeout awaiting offload, a failed offload, or a version change needs the full cycle.
+        if barrier.phase != "ready" and not (
+            barrier.phase == "paused"
+            and not barrier.pending_backend
+            and state.published_model_step in (None, model_step)
+        ):
+            raise RuntimeError("Request barrier requires confirmed offload and onload before publication")
         settings = cast(CrossWeightUpdateRolloutConfig, self.config.cross_weight_update_rollout)
         # TODO(timeout-reconciliation): freeze_timeout is also the shared install→resume→reopen budget. A timeout may
         # leave some entrypoints installed/reopened and others not, while ray.get timeout never cancels the RPCs.
@@ -506,5 +677,5 @@ class RolloutController:
         return registry
 
 
-RayRolloutController = ray.remote(RolloutController)
+RayRolloutController = ray.remote(concurrency_groups=ROLLOUT_CONTROLLER_CONCURRENCY_GROUPS)(RolloutController)
 RolloutControllerProxy: TypeAlias = ActorProxy[RayRolloutController]
