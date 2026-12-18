@@ -416,7 +416,7 @@ sysctl -w net.core.somaxconn=65536 2>/dev/null || true
 # ---------------------------------------------------------------------------
 # 4. xtuner runtime env  (stack-level, model-agnostic)
 # ---------------------------------------------------------------------------
-export PYTHONPATH="${REPO_DIR}/../package/cot_patched:${REPO_DIR}:${MINDSPEED_DIR}:${PYTHONPATH:-}"
+export PYTHONPATH="${REPO_DIR}:${MINDSPEED_DIR}:${PYTHONPATH:-}"
 export XTUNER_NPU_CPU_BIND="${XTUNER_NPU_CPU_BIND:-1}"
 export XTUNER_DISABLE_NUMA="${XTUNER_DISABLE_NUMA:-0}"
 export TRITON_ALL_BLOCKS_PARALLEL="${TRITON_ALL_BLOCKS_PARALLEL:-1}"
