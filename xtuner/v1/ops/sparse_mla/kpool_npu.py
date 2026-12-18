@@ -1086,9 +1086,9 @@ def _score_and_topk_aclnn_v2(
         from cann_ops_transformer.ops import lightning_indexer as _li_v2
     except ImportError as e:
         raise ImportError(
-            "aclnn_v2 backend needs the cached-workspace cann_ops_transformer wrapper; "
-            "put xtuner/package/cot_patched first on PYTHONPATH (see the 320B/16N launch "
-            "scripts)."
+            "aclnn_v2 backend needs the cann_ops_transformer wrapper that ships with CANN "
+            "(<ASCEND_HOME_PATH>/python/site-packages, already on PYTHONPATH via CANN's "
+            "set_env.sh); no extra PYTHONPATH mount is required."
         ) from e
 
     resolved_shard_start = shard_start if shard_start is not None else int(seq_ctx.shard_start)
