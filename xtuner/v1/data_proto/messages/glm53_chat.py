@@ -60,6 +60,7 @@ in the official ``chat_template.jinja``:
    empty supervision is harder to detect than a dropped sample.
 """
 
+import re
 from collections.abc import Mapping
 from typing import Any, Dict, List, Literal, Optional, TypedDict, TypeGuard, Union, cast
 
@@ -557,6 +558,21 @@ def render_glm53_chat(
         loss_mask.extend([loss] * len(value))
 
     append("[gMASK]<sop>", False)
+
+    # Multimodal CPT rows (InternS2 delivery corpus) arrive as a single "pretrain"
+    # message. Render the raw content with full loss -- except the media placeholder
+    # spans, which the visual tower replaces and must not carry text loss -- mirroring
+    # qwen35_chat.py's pretrain path (labels = tokens over the raw content).
+    if len(messages) == 1 and messages[0].get("role") == "pretrain":
+        content = _visible_text(messages[0].get("content", ""))
+        media_spans = "|".join(re.escape(p) for p in _MEDIA_PLACEHOLDER.values())
+        start = 0
+        for m in re.finditer(media_spans, content):
+            append(content[start : m.start()], True)
+            append(m.group(0), False)
+            start = m.end()
+        append(content[start:], True)
+        return text, loss_mask
     # The official GLM53 template always emits these, including when enable_thinking=False.
     effective_reasoning_effort = reasoning_effort if reasoning_effort in ("low", "high") else "max"
     append(f"<|system|>Reasoning Effort: {effective_reasoning_effort.capitalize()}", False)
