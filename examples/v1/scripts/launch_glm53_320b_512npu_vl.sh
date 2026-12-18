@@ -530,9 +530,6 @@ PYCANN
 )"
   echo "============================================================================================================================"
 } | tee -a "${RUN_DIR}/node_${NRANK}.txt"
-if [ "${MC2_STORM90_VENDOR:-1}" = "1" ]; then
-  [ -d "${MC2_STORM90_VENDOR_DIR}" ] && echo "[mc2-vendor] storm90 ACTIVE on this node" | tee -a "${RUN_DIR}/node_${NRANK}.txt" || echo "[mc2-vendor] storm90 NOT installed" | tee -a "${RUN_DIR}/node_${NRANK}.txt"
-fi
 echo "[profiler_config.json] full-capability config written to $PROFILER_CONFIG_JSON" \
   | tee -a "${RUN_DIR}/node_${NRANK}.txt"
 

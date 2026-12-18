@@ -457,9 +457,6 @@ RUN_CMD="torchrun ${DISTRIBUTED_ARGS} -m xtuner.v1.train.cli.sft --config ${CONF
   echo "[kda envs] FUSED_GATED_NORM=${XTUNER_NPU_FUSED_GATED_NORM:-} VARLEN=${XTUNER_KDA_VARLEN:-} PINNED_H2D=${XTUNER_KDA_PINNED_H2D:-} CONV_BWD=${XTUNER_NPU_CONV_BWD:-} SP_A2A_ASYNC=${XTUNER_KDA_SP_A2A_ASYNC:-} TRITON_ALL_BLOCKS_PARALLEL=${TRITON_ALL_BLOCKS_PARALLEL:-} TRITON_ALWAYS_COMPILE=${TRITON_ALWAYS_COMPILE:-}"
   echo "============================================================================================================================"
 } | tee -a "${RUN_DIR}/node_${NRANK}.txt"
-if [ "${MC2_STORM90_VENDOR:-1}" = "1" ]; then
-  [ -d "${MC2_STORM90_VENDOR_DIR}" ] && echo "[mc2-vendor] storm90 ACTIVE on this node" | tee -a "${RUN_DIR}/node_${NRANK}.txt" || echo "[mc2-vendor] storm90 NOT installed" | tee -a "${RUN_DIR}/node_${NRANK}.txt"
-fi
 echo "[profiler_config.json] full-capability config written to $PROFILER_CONFIG_JSON" \
   | tee -a "${RUN_DIR}/node_${NRANK}.txt"
 
