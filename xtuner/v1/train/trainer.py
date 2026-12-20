@@ -1236,6 +1236,10 @@ class Trainer:
             engine.from_hf(hf_path=model_path, strict=strict)
         elif load_checkpoint_path is None:
             engine.init_model_weights()
+        else:
+            # A resumed run takes its parameters and persistent buffers from the checkpoint;
+            # the model only rebuilds the buffers it derives from them.
+            engine.init_model_buffers()
 
         if model_path is not None:
             engine.model.set_hf(model_path)

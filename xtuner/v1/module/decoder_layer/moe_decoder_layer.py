@@ -301,7 +301,7 @@ class MoEDecoderLayer(nn.Module):
         n_shared_experts: int,
         with_shared_expert_gate: bool = False,
         hidden_factor: float = 1.0,
-        attention_config: MHAConfig | MLAConfig | GatedDeltaNetConfig | KDAConfig,
+        attention_config: MHAConfig | MLAConfig | GatedDeltaNetConfig | KDAConfig | None = None,
         rope_scaling_cfg: RopeScalingConfig | None = None,
         layer_type: Literal["full_attention", "sliding_attention"] | None = None,
         generate_config: GenerateConfig | None = None,
@@ -328,7 +328,7 @@ class MoEDecoderLayer(nn.Module):
         # and dispatch_postprocess (the wait). Env-gated; no-op when off.
         self.shared_overlap = os.environ.get("XTUNER_MOE_SHARED_OVERLAP", "0") == "1"
 
-        self.self_attn: MultiHeadAttention | MultiLatentAttention | GatedDeltaNet | KimiDeltaAttention = (
+        self.self_attn: MultiHeadAttention | MultiLatentAttention | GatedDeltaNet | KimiDeltaAttention | nn.Identity = (
             attention_config.build(
                 hidden_size=hidden_size,
                 layer_idx=layer_idx,
@@ -337,6 +337,8 @@ class MoEDecoderLayer(nn.Module):
                 layer_type=layer_type,
                 float8_cfg=float8_cfg,
             )
+            if attention_config is not None
+            else nn.Identity()
         )
         self.input_layernorm = RMSNorm(hidden_size, eps=rms_norm_eps, type=rms_norm_type)
         self.layer_idx = layer_idx
@@ -850,6 +852,21 @@ class MoEDecoderLayer(nn.Module):
             "router_topk_ids": [router_results["topk_ids"] for router_results in router_results_list],
         }
 
+    def _rollout_routed_experts_for_router(
+        self, hidden_states: torch.Tensor, seq_ctx: SequenceContext
+    ) -> torch.Tensor | None:
+        """Move this layer's rollout routed-expert IDs to the router device and dtype."""
+        if seq_ctx.rollout_routed_experts is not None and self.layer_idx < seq_ctx.rollout_routed_experts.shape[1]:
+            rollout_routed_experts = seq_ctx.rollout_routed_experts[:, self.layer_idx, :]  # seq_l, expert
+            # TODO: pin_memory() + to(device, non_blocking=True) on a CUDA stream would allow overlapping the transfer
+            # with prior-layer compute
+            return _prepare_rollout_routed_experts_for_router(
+                rollout_routed_experts,
+                hidden_states,
+                offload_rollout_routed_experts=seq_ctx.offload_rollout_routed_experts,
+            )
+        return None
+
     def _pre_moe_forward(
         self,
         hidden_states: torch.Tensor,
@@ -898,17 +915,7 @@ class MoEDecoderLayer(nn.Module):
         residual = hidden_states
         hidden_states = self.post_attention_layernorm(hidden_states)
 
-        if seq_ctx.rollout_routed_experts is not None and self.layer_idx < seq_ctx.rollout_routed_experts.shape[1]:
-            rollout_routed_experts = seq_ctx.rollout_routed_experts[:, self.layer_idx, :]  # seq_l, expert
-            # TODO: pin_memory() + to(device, non_blocking=True) on a CUDA stream would allow overlapping the transfer
-            # with prior-layer compute
-            rollout_routed_experts = _prepare_rollout_routed_experts_for_router(
-                rollout_routed_experts,
-                hidden_states,
-                offload_rollout_routed_experts=seq_ctx.offload_rollout_routed_experts,
-            )
-        else:
-            rollout_routed_experts = None
+        rollout_routed_experts = self._rollout_routed_experts_for_router(hidden_states, seq_ctx)
         router_results: RouterResults = self.gate(hidden_states, rollout_routed_experts)
         return residual, hidden_states, router_results, attn_outputs
 

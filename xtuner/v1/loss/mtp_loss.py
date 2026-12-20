@@ -1,5 +1,5 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-from typing import Any, Sequence
+from typing import Any, ClassVar, Sequence
 
 import torch
 import torch.distributed as dist
@@ -33,6 +33,7 @@ class MTPLossKwargs(CELossKwargs):
     """
 
     logprobs: torch.Tensor | None = None
+    sequence_fields: ClassVar[tuple[str, ...]] = ("shifted_labels", "loss_weight", "logprobs")
 
     def sp_split(self, sp_mesh: DeviceMesh) -> "MTPLossKwargs":
         super().sp_split(sp_mesh)

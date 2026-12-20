@@ -1,6 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 from abc import ABC, abstractmethod
-from typing import Annotated, Any, Literal, TypeVar
+from typing import Annotated, Any, ClassVar, Literal, TypeVar
 
 import torch
 import torch.nn as nn
@@ -46,6 +46,11 @@ class BaseLossKwargs(BaseModel):
     """
 
     model_config = ConfigDict(title="loss keyword arguments", extra="forbid", arbitrary_types_allowed=True)
+
+    #: Names of the per-token tensors of this class, in packed-row order. A sequence-parallel
+    #: doc-chunk remap permutes these fields and only these; a class holding attention-target
+    #: tensors must declare them.
+    sequence_fields: ClassVar[tuple[str, ...] | None] = None
 
     def chunk(self, chunk_size) -> list["BaseLossKwargs"]:
         tensor_fields: dict[str, tuple[torch.Tensor, ...]] = {}

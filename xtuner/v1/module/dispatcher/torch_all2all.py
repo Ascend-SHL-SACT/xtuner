@@ -80,7 +80,9 @@ class TorchAll2AllDispatchResult(DispatchResult):
 
 
 class TorchAll2AllPostDispatchResult(PostDispatchResult):
-    row_ids_map: torch.Tensor
+    # A size-1 process group skips the identity post-dispatch permute, so the
+    # map is absent on that path.
+    row_ids_map: torch.Tensor | None
 
 
 class TorchAll2AllPreCombineResult(PreCombineResult):
@@ -105,6 +107,25 @@ def _record_stream(tensor: torch.Tensor, stream: torch.cuda.Stream) -> None:
     while isinstance(tensor, AsyncCollectiveTensor):
         tensor = tensor._get_acs_underlying_tensor()
     tensor.record_stream(stream)
+
+
+def _single_rank_dispatch(
+    hidden_states: torch.Tensor,
+    topk_ids: torch.Tensor,
+    n_routed_experts: int,
+) -> tuple[torch.Tensor, torch.Tensor, list[int], list[int]]:
+    """Size-1 process group: every all-to-all here is the identity, so skip it.
+
+    The meta a2a, the token-count D2H and its stream synchronize, and the hidden
+    self-copy otherwise cost a ``[T*topk, H]`` copy plus a full-device sync per
+    MoE layer per micro-batch at EP1, which balloons the backward's transient
+    footprint.
+    """
+    tokens_per_expert = torch.histc(topk_ids, bins=n_routed_experts, min=0, max=n_routed_experts)
+    total_rows = hidden_states.shape[0]
+    # Keep the group shape (ep_size, experts_per_rank) the ws>1 path returns so
+    # the postprocess/combine derivations are unchanged.
+    return hidden_states, tokens_per_expert.view(1, -1), [total_rows], [total_rows]
 
 
 def _dispatch(
@@ -449,12 +470,19 @@ class TorchAll2AllDispatcher(
         decoding: bool = False,
     ) -> TorchAll2AllDispatchResult:
         if not async_op:
-            hidden_states, tokens_per_expert_group, input_splits, output_splits = _dispatch(
-                pre_dispatched["hidden_states"],
-                pre_dispatched["topk_ids"],
-                self._n_routed_experts,
-                self._process_group,
-            )
+            if self._process_group.size() == 1 and self._expert_tp is None:
+                hidden_states, tokens_per_expert_group, input_splits, output_splits = _single_rank_dispatch(
+                    pre_dispatched["hidden_states"],
+                    pre_dispatched["topk_ids"],
+                    self._n_routed_experts,
+                )
+            else:
+                hidden_states, tokens_per_expert_group, input_splits, output_splits = _dispatch(
+                    pre_dispatched["hidden_states"],
+                    pre_dispatched["topk_ids"],
+                    self._n_routed_experts,
+                    self._process_group,
+                )
             tp_rank_row_counts = [hidden_states.shape[0]]
             if self._expert_tp is not None:
                 hidden_states, tp_rank_row_counts = self._expert_tp.all_gather_rows(hidden_states)
@@ -481,17 +509,24 @@ class TorchAll2AllDispatcher(
             assert backward_finished_event is not None, "Please use `async_op=True` for dispatch_preprocess!"
             assert forward_previous_event is not None, "Please use `async_op=True` for dispatch_preprocess!"
 
-            hidden_states, tokens_per_expert_group, input_splits, output_splits = _async_dispatch(
-                pre_dispatched["hidden_states"],
-                pre_dispatched["topk_ids"],
-                self._n_routed_experts,
-                forward_previous_event,
-                forward_finished_event,
-                backward_previous_event,
-                backward_finished_event,
-                self._comm_stream,
-                self._process_group,
-            )
+            if self._process_group.size() == 1 and self._expert_tp is None:
+                hidden_states, tokens_per_expert_group, input_splits, output_splits = _single_rank_dispatch(
+                    pre_dispatched["hidden_states"],
+                    pre_dispatched["topk_ids"],
+                    self._n_routed_experts,
+                )
+            else:
+                hidden_states, tokens_per_expert_group, input_splits, output_splits = _async_dispatch(
+                    pre_dispatched["hidden_states"],
+                    pre_dispatched["topk_ids"],
+                    self._n_routed_experts,
+                    forward_previous_event,
+                    forward_finished_event,
+                    backward_previous_event,
+                    backward_finished_event,
+                    self._comm_stream,
+                    self._process_group,
+                )
             tp_rank_row_counts = [hidden_states.shape[0]]
             if self._expert_tp is not None:
                 comm_stream = cast(torch.cuda.Stream, self._comm_stream)
@@ -549,6 +584,17 @@ class TorchAll2AllDispatcher(
             assert dispatched["forward_finished_event"] is not None, "Please use `async_op=True` for dispatch!"
             self.wait_comm_stream(dispatched["forward_finished_event"])
 
+        if self._process_group.size() == 1 and self._expert_tp is None:
+            # permute #1 already produced the expert-grouped order and the size-1
+            # a2a is the identity, so the second permute would copy
+            # [T*topk, H] through an identity map; pass the tensor through and
+            # mark the map absent for combine_preprocess.
+            return TorchAll2AllPostDispatchResult(
+                hidden_states=dispatched["hidden_states"],
+                row_ids_map=None,
+                tokens_per_expert=dispatched["tokens_per_expert_group"].sum(dim=0),
+            )
+
         tokens_per_expert_group = dispatched["tokens_per_expert_group"]
         token_counts = tokens_per_expert_group.ravel().to(torch.long)
         if self._expert_tp is not None:
@@ -605,10 +651,16 @@ class TorchAll2AllDispatcher(
         decoding: bool = False,
     ) -> TorchAll2AllPreCombineResult:
         if len(hidden_states) != 0:
-            hidden_states = unpermute(
-                hidden_states,
-                post_dispatched["row_ids_map"],
-            )
+            row_ids_map = post_dispatched["row_ids_map"]
+            if row_ids_map is None:
+                # Size-1 process group: post-dispatch skipped its identity
+                # permute, so there is nothing to undo here.
+                pass
+            else:
+                hidden_states = unpermute(
+                    hidden_states,
+                    row_ids_map,
+                )
 
         if async_op:
             backward_previous_event = cast(torch.cuda.Event, torch.cuda.Event())
@@ -646,6 +698,7 @@ class TorchAll2AllDispatcher(
         async_op: bool = False,
         decoding: bool = False,
     ) -> CombineResult:
+        single_rank = self._process_group.size() == 1 and self._expert_tp is None
         if not async_op:
             hidden_states_for_combine = pre_combined["hidden_states"]
             if self._expert_tp is not None:
@@ -653,12 +706,16 @@ class TorchAll2AllDispatcher(
                     hidden_states_for_combine,
                     dispatched["tp_rank_row_counts"],
                 )
-            hidden_states = all_to_all_single_autograd(
-                hidden_states_for_combine,
-                input_split_sizes=dispatched["output_splits"],
-                output_split_sizes=dispatched["input_splits"],
-                group=self._process_group,
-            )
+            if single_rank:
+                # Size-1 process group: the combine a2a is the identity self-copy.
+                hidden_states = hidden_states_for_combine
+            else:
+                hidden_states = all_to_all_single_autograd(
+                    hidden_states_for_combine,
+                    input_split_sizes=dispatched["output_splits"],
+                    output_split_sizes=dispatched["input_splits"],
+                    group=self._process_group,
+                )
             forward_finished_event = None
             backward_previous_event = None
         else:
@@ -688,17 +745,22 @@ class TorchAll2AllDispatcher(
                 forward_previous_event = tp_forward_finished_event
                 backward_finished_event = tp_backward_previous_event
 
-            hidden_states = _async_combine(
-                hidden_states_for_combine,
-                dispatched["output_splits"],
-                dispatched["input_splits"],
-                forward_previous_event,
-                forward_finished_event,
-                backward_previous_event,
-                backward_finished_event,
-                self._comm_stream,
-                self._process_group,
-            )
+            if single_rank:
+                # Size-1 process group: skip the identity combine a2a; the
+                # events stay so the async pipeline's ordering is unchanged.
+                hidden_states = hidden_states_for_combine
+            else:
+                hidden_states = _async_combine(
+                    hidden_states_for_combine,
+                    dispatched["output_splits"],
+                    dispatched["input_splits"],
+                    forward_previous_event,
+                    forward_finished_event,
+                    backward_previous_event,
+                    backward_finished_event,
+                    self._comm_stream,
+                    self._process_group,
+                )
 
         if not decoding:
             return TorchAll2AllCombineResult(

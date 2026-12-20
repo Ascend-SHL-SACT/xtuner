@@ -105,6 +105,12 @@ class BaseComposeModel(BaseModel):
         self.language_model.init_weights()
         self.multi_modal_projector.init_weights()
 
+    @override
+    def init_buffers(self) -> None:
+        self.vision_tower.init_buffers()
+        self.language_model.init_buffers()
+        self.multi_modal_projector.init_buffers()
+
     def fully_shard(
         self,
         fsdp_config: FSDPConfig,
