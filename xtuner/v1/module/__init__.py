@@ -11,6 +11,7 @@ from .attention import (
 )
 from .dispatcher import NaiveDispatcher, TorchAll2AllDispatcher, build_dispatcher
 from .head import LMHead, ValueHead
+from .ngram import EngramMemory, NGramConfig, PositionAwareCausalDepthwiseConv1d, init_ngram_device_mesh
 from .rms_norm import RMSNorm
 from .rope import (
     Qwen3VLTextRotaryEmbedding,
@@ -26,6 +27,10 @@ from .router import GreedyRouter, GreedyRouterConfig, NoAuxRouter, NoAuxRouterCo
 
 __all__ = [
     "RMSNorm",
+    "EngramMemory",
+    "NGramConfig",
+    "PositionAwareCausalDepthwiseConv1d",
+    "init_ngram_device_mesh",
     "MultiHeadAttention",
     "MultiLatentAttention",
     "MHAConfig",

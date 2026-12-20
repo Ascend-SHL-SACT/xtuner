@@ -34,6 +34,25 @@ from .vlm_jsonl import VLMJsonlDataset
 logger = get_logger()
 
 
+def _aligned_token_counts(num_tokens: np.ndarray, alignment: int) -> np.ndarray:
+    """Round every token count up to a multiple of ``alignment``.
+
+    Collators that pad every document to a compression grid need the packer to
+    budget the padded document lengths; otherwise the alignment padding pushes
+    packed rows past ``pack_max_length`` and the collator drops trailing documents.
+
+    Args:
+        num_tokens (np.ndarray): Raw token count of every document.
+        alignment (int): Document length multiple required by the collator.
+
+    Returns:
+        np.ndarray: The aligned token counts, in the input dtype.
+    """
+    if alignment <= 1:
+        return num_tokens
+    return (((num_tokens + alignment - 1) // alignment) * alignment).astype(num_tokens.dtype)
+
+
 def get_pack_infos_by_soft_split(inds: list[int], dataset_id: int, num_tokens: np.ndarray, pack_max_length: int):
     item_buffer: list[int] = []
     length_buffer: list[int] = []
@@ -70,20 +89,32 @@ def get_pack_infos_by_soft_split(inds: list[int], dataset_id: int, num_tokens: n
 
 
 class _LegacySoftPackDataset(torch.utils.data.Dataset):
-    def __init__(self, datasets, pack_max_length=2048, global_pack=False, seed: int | None = None):
+    def __init__(
+        self,
+        datasets,
+        pack_max_length=2048,
+        global_pack=False,
+        seed: int | None = None,
+        pack_token_alignment: int = 1,
+    ):
         self.random = random.Random()
         if seed is not None:
             self.random = random.Random(seed)
 
+        self.pack_token_alignment = int(pack_token_alignment)
         if global_pack:
-            num_tokens = [np.concatenate([dset.num_tokens for dset in datasets])]
+            num_tokens = [
+                np.concatenate(
+                    [_aligned_token_counts(dset.num_tokens, self.pack_token_alignment) for dset in datasets]
+                )
+            ]
             proxy_attn_flops = [np.concatenate([dset.proxy_attn_flops for dset in datasets])]
             assert len(num_tokens[0]) == len(proxy_attn_flops[0]), (
                 f"num_tokens and proxy_attn_flops should have the same length after concatenation. but got {len(num_tokens[0])} and {len(proxy_attn_flops[0])}"
             )
             datasets = [ConcatDataset(datasets)]
         else:
-            num_tokens = [dset.num_tokens for dset in datasets]
+            num_tokens = [_aligned_token_counts(dset.num_tokens, self.pack_token_alignment) for dset in datasets]
             proxy_attn_flops = [dset.proxy_attn_flops for dset in datasets]
 
         self.datasets = datasets
@@ -125,7 +156,10 @@ class _LegacySoftPackDataset(torch.utils.data.Dataset):
         pack_pg = dist.new_group(timeout=datetime.timedelta(seconds=7200)) if dist.is_initialized() else None
 
         h = xxhash.xxh128()
-        h.update(f"{self.seed}_{self.pack_max_length}_{self.global_pack}".encode())
+        # An alignment of one packs the raw token counts, as before the alignment existed;
+        # its key stays the old one so those caches keep hitting.
+        alignment_key = f"_{self.pack_token_alignment}" if self.pack_token_alignment > 1 else ""
+        h.update(f"{self.seed}_{self.pack_max_length}_{self.global_pack}{alignment_key}".encode())
         for nt in num_tokens:
             h.update(np.ascontiguousarray(nt).data.tobytes())
         pack_dir = _get_mmap_dir() / "xtuner_soft_pack_cache" / h.hexdigest()
@@ -403,6 +437,7 @@ class ExpandSoftPackDataset(_LegacySoftPackDataset):
         pack_chunk_size: int = 10000,
         pack_workers: int = 8,
         seed: int | None = None,
+        pack_token_alignment: int = 1,
     ):
         self.pack_extra_buffer_size = pack_extra_buffer_size
         self.pack_workers = pack_workers
@@ -417,6 +452,7 @@ class ExpandSoftPackDataset(_LegacySoftPackDataset):
             pack_max_length=pack_max_length,
             global_pack=global_pack,
             seed=seed,
+            pack_token_alignment=pack_token_alignment,
         )
 
     def get_pack_infos(

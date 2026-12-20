@@ -20,6 +20,7 @@ from xtuner.v1.utils import get_logger, log_rank0, profile_time
 
 from ..datasets.collator import ColateItem
 from .collator import (
+    deepseek_v41_sft_collator,
     fake_collator,
     glm53_vl_sft_collator,
     intern_s1_vl_sft_collator,
@@ -141,6 +142,24 @@ def build_datasets(
     return datasets
 
 
+def _pack_token_alignment(dataloader_config: "DataloaderConfig") -> int:
+    """Return the per-document token alignment the packing step must budget for.
+
+    Documents are padded to the collator's alignment inside the collated row, so the
+    packer must count those pads when filling a pack. Otherwise the aligned row
+    overflows ``pack_max_length`` and the collator drops trailing documents.
+
+    Args:
+        dataloader_config (DataloaderConfig): The dataloader configuration.
+
+    Returns:
+        int: Per-document alignment, or 1 when the collator does not align documents.
+    """
+    if dataloader_config.collator == "deepseek_v41_sft_collator":
+        return int(dataloader_config.collator_kwargs.get("doc_alignment", 1))
+    return 1
+
+
 # TODO: Removed in version 1.1.0
 def build_dataloader(
     dataloader_config: "DataloaderConfig",
@@ -166,6 +185,7 @@ def build_dataloader(
         | HardPackDataset
         | MLLMPretrainHybridPackDataset
     )
+    pack_token_alignment = _pack_token_alignment(dataloader_config)
     if dataloader_config.pack_level == "soft":
         log_rank0.info("[Dataset] Start packing data of ExpandSoftPackDataset.")
         dataset = ExpandSoftPackDataset(
@@ -176,6 +196,7 @@ def build_dataloader(
             global_pack=dataloader_config.global_pack,
             pack_extra_buffer_size=dataloader_config.pack_extra_buffer_size,
             seed=seed,
+            pack_token_alignment=pack_token_alignment,
         )
     elif dataloader_config.pack_level == "mllm_hybrid":
         log_rank0.info("[Dataset] Start packing data of MLLMPretrainHybridPackDataset.")
@@ -205,6 +226,7 @@ def build_dataloader(
             pack_max_length=dataloader_config.pack_max_length,
             global_pack=dataloader_config.global_pack,
             seed=seed,
+            pack_token_alignment=pack_token_alignment,
         )
     else:
         raise NotImplementedError(f"Unsupported pack level: {dataloader_config.pack_level}")
@@ -283,6 +305,7 @@ class DataloaderConfig(BaseDataloaderConfig):
     collator: Annotated[
         Literal[
             "sft_llm_collator",
+            "deepseek_v41_sft_collator",
             "intern_s1_vl_sft_collator",
             "qwen3_vl_sft_collator",
             "glm53_vl_sft_collator",
@@ -368,6 +391,7 @@ class DataloaderConfig(BaseDataloaderConfig):
     def build_collator(self):
         builtin = {
             "sft_llm_collator": sft_llm_collator,
+            "deepseek_v41_sft_collator": deepseek_v41_sft_collator,
             "intern_s1_vl_sft_collator": intern_s1_vl_sft_collator,
             "qwen3_vl_sft_collator": qwen3_vl_sft_collator,
             "glm53_vl_sft_collator": glm53_vl_sft_collator,
@@ -457,6 +481,7 @@ class DataloaderConfig(BaseDataloaderConfig):
                 | MLLMPretrainHybridPackDataset
                 | PresetPackDataset
             )
+            pack_token_alignment = _pack_token_alignment(self)
             if self.pack_level == "soft":
                 log_rank0.info("[Dataset] Start packing data of ExpandSoftPackDataset.")
                 dataset = ExpandSoftPackDataset(
@@ -467,6 +492,7 @@ class DataloaderConfig(BaseDataloaderConfig):
                     global_pack=self.global_pack,
                     pack_extra_buffer_size=self.pack_extra_buffer_size,
                     seed=seed,
+                    pack_token_alignment=pack_token_alignment,
                 )
             elif self.pack_level == "mllm_hybrid":
                 log_rank0.info("[Dataset] Start packing data of MLLMPretrainHybridPackDataset.")
@@ -498,6 +524,7 @@ class DataloaderConfig(BaseDataloaderConfig):
                     pack_max_length=self.pack_max_length,
                     global_pack=self.global_pack,
                     seed=seed,
+                    pack_token_alignment=pack_token_alignment,
                 )
             elif self.pack_level == "preset":
                 if self.pack_config_path is None or self.sampler_config_path is None:
