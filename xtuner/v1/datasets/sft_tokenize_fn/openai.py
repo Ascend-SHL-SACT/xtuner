@@ -106,6 +106,9 @@ class OpenaiTokenizeFunction(CachableTokenizeFunction[DataItem]):
             if self.chat_template_name in {"glm5.2", "glm5.3"}:
                 # Renderer changes are not included in the entry-point source hash.
                 _source_hash += "_literal_added_tokens_v2"
+            elif self.chat_template_name == "deepseek_v41":
+                # Renderer changes are not included in the entry-point source hash.
+                _source_hash += "_template_branches_v1"
             self._hash = f"{_tokenizer_hash}_{_template_hash}_{_source_hash}"
         else:
             assert isinstance(self._hash, str), (
