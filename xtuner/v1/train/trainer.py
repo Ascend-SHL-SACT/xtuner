@@ -119,6 +119,8 @@ class PerformanceStatistics(TypedDict):
     local_step_seqlen_tokens: int
     local_step_consumed_img_tokens: int | None
     local_total_consumed_tokens: int
+    # Sequence slots (including packing padding) accumulated across ranks; named for
+    # compatibility with the existing log key and dashboards.
     approximate_total_consumed_tokens: int
     tgs: float
     seqlen_tgs: float
@@ -643,12 +645,13 @@ class Trainer:
         self._debug = debug
         self._seed = seed
 
-        # 日志变量前缀规则：
-        # 空间上，当前rank的用 local_，默认 reduced 无前缀
-        # 时间上，当前步用 step_, 累积用 total_
-        # self._local_total_consumed_tokens 表示时间上累积到现在的当前rank的和，resume则只考虑resume步数到现在
+        # self._local_total_consumed_tokens is this rank's cumulative non-padding text
+        # tokens since resume; self._local_total_seqlen_tokens is its cumulative sequence
+        # slots, which is rank-invariant for packed rows and feeds the global approximation.
         self._local_total_consumed_tokens = 0
+        self._local_total_seqlen_tokens = 0
         self._init_total_tokens = 0
+        self._init_total_seqlen_tokens = 0
 
         self._train_time = 0
         self._train_time_offset = 0
@@ -952,13 +955,15 @@ class Trainer:
 
             self._cur_step += 1
             step_tokens = train_step_info["step_consumed_tokens"]
+            step_seqlen_tokens = train_step_info["step_seqlen_tokens"]
             self._local_total_consumed_tokens += step_tokens
+            self._local_total_seqlen_tokens += step_seqlen_tokens
             self._train_time = time_after_train_step - train_begin
 
             # Compute training metrics
             training_metrics = self._compute_performance_metrics(
                 local_step_consumed_tokens=step_tokens,
-                local_step_seqlen_tokens=train_step_info["step_seqlen_tokens"],
+                local_step_seqlen_tokens=step_seqlen_tokens,
                 local_step_consumed_img_tokens=train_step_info.get("step_consumed_img_tokens"),
                 step_time=step_time,
             )
@@ -1363,6 +1368,9 @@ class Trainer:
         total_consumed_tokens = (
             self._reduce_number_across_rank(self._local_total_consumed_tokens) + self._init_total_tokens
         )
+        total_seqlen_tokens = (
+            self._reduce_number_across_rank(self._local_total_seqlen_tokens) + self._init_total_seqlen_tokens
+        )
 
         if self.cur_step % ckp_interval == 0:
             DEVICE_MODULE.empty_cache()
@@ -1415,6 +1423,7 @@ class Trainer:
                             "cur_step": self.cur_step,
                             "cur_epoch": self._cur_epoch,
                             "total_consumed_tokens": total_consumed_tokens,
+                            "total_seqlen_tokens": total_seqlen_tokens,
                             "train_time_offset": self._train_time + self._train_time_offset,
                         }
                     )
@@ -1837,8 +1846,11 @@ class Trainer:
 
         tgs = local_step_consumed_tokens / step_time
         seqlen_tgs = local_step_seqlen_tokens / step_time
+        # Use the rank-invariant sequence-slot count for the global total; the non-padding
+        # consumed count differs across ranks with packed documents and their alignment pads.
+        # This assumes every rank carries the same number of sequence slots per step.
         approximate_total_consumed_tokens = (
-            self._init_total_tokens + self._local_total_consumed_tokens * self.world_size
+            self._init_total_seqlen_tokens + self._local_total_seqlen_tokens * self.world_size
         )
         # TODO: approximate_total_consumed_tokens_per_rank could be incorrect if world_size changed.
         #       So calculate `eta_seconds = step_time * remaining_steps` instead?
@@ -1848,7 +1860,7 @@ class Trainer:
         remaining_steps = self.total_step - self.cur_step
         avg_tokens_per_step = approximate_total_consumed_tokens_per_rank / self.cur_step
         remaining_tokens = remaining_steps * avg_tokens_per_step
-        eta_seconds = remaining_tokens / max(tgs, 1)
+        eta_seconds = remaining_tokens / max(seqlen_tgs, 1)
         eta_hms = str(timedelta(seconds=int(eta_seconds)))
 
         return PerformanceStatistics(
@@ -2299,6 +2311,9 @@ class Trainer:
         if load_checkpoint_cfg.load_dataset:
             self._train_time_offset = train_state["train_time_offset"]
             self._init_total_tokens = train_state.get("total_consumed_tokens", 0)  # default 0 for BC
+            # Old checkpoints carry only the consumed count; use it as the slot fallback
+            # until new steps accumulate slot totals.
+            self._init_total_seqlen_tokens = train_state.get("total_seqlen_tokens", self._init_total_tokens)
 
             dataloader_path = resume_from / self._SAVE_DATALOADER_DIR
             self._resume_dataloader(dataloader_path)
