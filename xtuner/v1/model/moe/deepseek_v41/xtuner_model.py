@@ -14,6 +14,7 @@ branches, and each layer hands the cross-layer carry to the next one as its
 import copy
 import json
 import os
+import re
 from collections.abc import Sequence
 from contextvars import ContextVar
 from pathlib import Path
@@ -21,6 +22,7 @@ from typing import Any, ClassVar
 
 import torch
 import torch.distributed as dist
+from pydantic import model_validator
 from torch import nn
 from torchtitan.models.common.rope import ComplexRoPE
 from torchtitan_npu.models.deepseek_v4_1.mhc import HcPost, HcPre
@@ -72,6 +74,16 @@ def _rope_config(
     return ComplexRoPE.Config(dim=dim, theta=theta, max_seq_len=max_seq_len, scaling=scaling, **kwargs)
 
 
+def _check_max_seq_len(max_seq_len: int, max_position_embeddings: int) -> None:
+    """Keep the RoPE cache length within the model's positional capacity."""
+    if max_seq_len <= 0:
+        raise ValueError(f"max_seq_len must be positive, got {max_seq_len}")
+    if max_seq_len > max_position_embeddings:
+        raise ValueError(
+            f"max_seq_len ({max_seq_len}) cannot exceed max_position_embeddings ({max_position_embeddings})"
+        )
+
+
 class DeepSeekV41Config(MoEConfig):
     """Config of DeepSeek-V4.1-Flash for XTuner.
 
@@ -114,7 +126,8 @@ class DeepSeekV41Config(MoEConfig):
         hc_mult (int): Number of hyper-connection branches.
         hc_sinkhorn_iters (int): Sinkhorn iterations of the hyper-connections.
         hc_eps (float): Sinkhorn stabilizer.
-        max_seq_len (int): Length the RoPE cache is built for.
+        max_seq_len (int): Length of the RoPE cache. It must cover the longest
+            position a row can contain and cannot exceed ``max_position_embeddings``.
     """
 
     model_type: str = "deepseek_v41"
@@ -183,12 +196,21 @@ class DeepSeekV41Config(MoEConfig):
     # compressor on its eager pooling).
     eager_fused: bool = False
 
+    @model_validator(mode="after")
+    def _validate_max_seq_len(self) -> "DeepSeekV41Config":
+        """Keep the RoPE cache length within the model's positional capacity."""
+        _check_max_seq_len(self.max_seq_len, self.max_position_embeddings)
+        return self
+
     @classmethod
-    def from_hf(cls, hf_path: str | Path) -> "DeepSeekV41Config":
+    def from_hf(cls, hf_path: str | Path, max_seq_len: int | None = None) -> "DeepSeekV41Config":
         """Read the HF ``config.json`` of DeepSeek-V4.1-Flash.
 
         Args:
             hf_path (str | Path): Model directory holding ``config.json``.
+            max_seq_len (int | None): Length of the RoPE cache. Defaults to the
+                config's bounded default rather than the full 1M context, whose
+                caches would take several GiB per rank.
 
         Returns:
             DeepSeekV41Config: The model config.
@@ -197,9 +219,12 @@ class DeepSeekV41Config(MoEConfig):
         text = hf["text_config"]
         num_layers = text["num_hidden_layers"]
         scaling = text["rope_scaling"]
+        if max_seq_len is None:
+            max_seq_len = min(cls.model_fields["max_seq_len"].default, text["max_position_embeddings"])
         return cls(
             vocab_size=text["vocab_size"],
             max_position_embeddings=text["max_position_embeddings"],
+            max_seq_len=max_seq_len,
             eos_token_id=hf.get("eos_token_id", 1),
             pad_token_id=hf.get("pad_token_id", 2),
             num_hidden_layers=num_layers,
@@ -236,8 +261,9 @@ class DeepSeekV41Config(MoEConfig):
             candidate_topk_blocks=text["candidate_topk_blocks"],
             candidate_block_size=text["candidate_block_size"],
             rope_theta=text["rope_theta"],
-            engram_layer_ids=list(text.get("engram_layer_ids", [])),
-            engram_num_embeddings=list(text.get("engram_num_embeddings", [])),
+            # Engram is not wired into the model yet; drop its layers so the config can build.
+            engram_layer_ids=[],
+            engram_num_embeddings=[],
             engram_max_ngram_size=text.get("engram_max_ngram_size", 4),
             engram_vocab_size=text.get("engram_vocab_size", 0),
             engram_n_heads=text.get("engram_n_heads", 0),
@@ -316,8 +342,9 @@ class DeepSeekV41Flash30BConfig(DeepSeekV41Config):
         hc_mult=4,
         hc_sinkhorn_iters=20,
         hc_eps=1e-6,
-        engram_layer_ids=[1, 6],
-        engram_num_embeddings=[12001144, 12002772],
+        # Engram is not wired into the model yet; keep its layers empty by default.
+        engram_layer_ids=[],
+        engram_num_embeddings=[],
         engram_max_ngram_size=4,
         engram_vocab_size=1000000,
         engram_n_heads=4,
@@ -335,6 +362,73 @@ class DeepSeekV41(MoE):
     """
 
     config: DeepSeekV41Config
+
+    @override
+    def _model_hf_keys(self, key: str) -> list[str]:
+        """Map XTuner parameter names to the official DeepSeek-V4.1 HF keys.
+
+        The official checkpoint stores each routed expert separately and names the
+        hyper-connection and attention modules differently; the fused XTuner expert
+        tensors expand to one key per projection and expert in row order. The
+        official checkpoint is quantized with separate ``.scale`` tensors and also
+        contains vision, MTP and Engram tensors, so loading it requires dequantized
+        and filtered text-backbone weights.
+        """
+        if self.config.tie_word_embeddings and "lm_head" in key:
+            key = key.replace("lm_head", "embed_tokens")
+        if key == "embed_tokens.weight":
+            return ["embed.weight"]
+        if key == "lm_head.weight":
+            return ["head.weight"]
+        if key == "norm.weight":
+            return ["norm.weight"]
+
+        layer_key = re.sub(r"^layers\.(\d+)\.", "", key)
+        layer_prefix = key[: len(key) - len(layer_key)]
+        if not layer_prefix:
+            return [key]
+
+        if layer_key == "input_layernorm.weight":
+            return [layer_prefix + "attn_norm.weight"]
+        if layer_key == "post_attention_layernorm.weight":
+            return [layer_prefix + "ffn_norm.weight"]
+        shared_map = {
+            "shared_experts.gate_proj.weight": "ffn.shared_experts.w1.weight",
+            "shared_experts.up_proj.weight": "ffn.shared_experts.w3.weight",
+            "shared_experts.down_proj.weight": "ffn.shared_experts.w2.weight",
+        }
+        if layer_key in shared_map:
+            return [layer_prefix + shared_map[layer_key]]
+        if layer_key == "gate.weight":
+            return [layer_prefix + "ffn.gate.weight"]
+        if layer_key == "gate.router.e_score_correction_bias":
+            return [layer_prefix + "ffn.gate.bias"]
+
+        if layer_key == "experts.fused_w1w3.weight":
+            return [
+                f"{layer_prefix}ffn.experts.{expert}.{proj}.weight"
+                for expert in range(self.config.n_routed_experts)
+                for proj in ("w1", "w3")
+            ]
+        if layer_key == "experts.fused_w2.weight":
+            return [f"{layer_prefix}ffn.experts.{expert}.w2.weight" for expert in range(self.config.n_routed_experts)]
+
+        hc_map = {
+            "hc_attn_pre.hc_fn": "hc_attn_fn",
+            "hc_attn_pre.hc_base": "hc_attn_base",
+            "hc_attn_pre.hc_scale": "hc_attn_scale",
+            "hc_ffn_pre.hc_fn": "hc_ffn_fn",
+            "hc_ffn_pre.hc_base": "hc_ffn_base",
+            "hc_ffn_pre.hc_scale": "hc_ffn_scale",
+        }
+        if layer_key in hc_map:
+            return [layer_prefix + hc_map[layer_key]]
+
+        if layer_key.startswith("v41_attention."):
+            suffix = layer_key[len("v41_attention.") :]
+            return [f"{layer_prefix}attn.{suffix}"]
+
+        raise ValueError(f"Unmapped DeepSeek-V4.1 parameter name: {key}")
 
     @override
     @torch.no_grad()
@@ -367,6 +461,8 @@ class DeepSeekV41(MoE):
 
         if len(config.engram_num_embeddings) != len(config.engram_layer_ids):
             raise ValueError("engram_num_embeddings must name one table size per engram layer.")
+        # The example config assigns max_seq_len after construction, so re-check it here.
+        _check_max_seq_len(config.max_seq_len, config.max_position_embeddings)
 
         rope = _rope_config(
             config.rope_theta,

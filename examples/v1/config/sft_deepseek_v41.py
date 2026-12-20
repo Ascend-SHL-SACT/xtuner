@@ -48,6 +48,9 @@ pack_max_length = int(os.environ.get("PACK_MAX_LENGTH", "8192"))
 total_step = int(os.environ.get("TOTAL_STEP", "10"))
 
 model_cfg = get_model_config("deepseek-v41-flash-30b")
+# The RoPE cache is built at model construction, so size it to the longest row the
+# training packing can produce instead of the model's full context.
+model_cfg.max_seq_len = max(sample_max_length, pack_max_length)
 model_cfg.dispatcher = _get_dispatcher()
 model_cfg.ep_size = ep_size
 model_cfg.compile_cfg = False
@@ -110,11 +113,15 @@ if not eager_fused:
 
             torch_npu.npu.aclnn.allow_hf32 = False
 # An Engram table hashes the tokenizer's compressed vocabulary: the map is built from the
-# model's tokenizer file. ENGRAM=0 leaves the Engram layers out of the model.
+# model's tokenizer file. Engram layers are not wired into the V4.1 layer yet, so they
+# are dropped by default; ENGRAM=1 keeps the official Engram layers for experiments.
 model_cfg.engram_tokenizer_path = os.path.join(TOKENIZER_PATH, "tokenizer.json")
-if not _get_bool_env("ENGRAM", True):
+if not _get_bool_env("ENGRAM", False):
     model_cfg.engram_layer_ids = []
     model_cfg.engram_num_embeddings = []
+else:
+    model_cfg.engram_layer_ids = [1, 6]
+    model_cfg.engram_num_embeddings = [12001144, 12002772]
 # Linear W8A8 QAT: XTUNER_QUANT_LINEAR=w8a8_dynamic quantizes every linear layer of
 # the model, the attention's included, while training in bf16.
 if linear_quant_config_from_env() is not None and _get_bool_env("FP8", False):

@@ -1,3 +1,4 @@
+import json
 import os
 import socket
 import sys
@@ -157,6 +158,17 @@ def record_git_info(staged_path: Path, unstaged_path: Path) -> Annotated[str, "C
 
 
 def is_hf_model_path(path: str | Path) -> tuple[bool, Exception | None]:
+    config_path = Path(path) / "config.json"
+    if config_path.is_file():
+        # Some model types are not registered in the installed Transformers version;
+        # recognize the model type directly from the HF config file.
+        try:
+            with config_path.open(encoding="utf-8") as f:
+                model_type = json.load(f).get("model_type")
+        except Exception:
+            model_type = None
+        if model_type == "deepseek_v41":
+            return True, None
     try:
         AutoConfig.from_pretrained(path, trust_remote_code=True)
     except KeyboardInterrupt as e:
