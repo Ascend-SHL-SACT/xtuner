@@ -6,7 +6,7 @@ from cyclopts import Parameter
 from pydantic import BaseModel, ConfigDict, Field
 from typing_extensions import Annotated
 
-from xtuner.v1.optim import AdamW, Muon, Optimizer, SwapAdamW
+from xtuner.v1.optim import AdamW, FusedAdamW, FusedSwapAdamW, Muon, Optimizer, SwapAdamW
 from xtuner.v1.utils import get_logger
 
 
@@ -36,6 +36,9 @@ class AdamWConfig(OptimConfig):
     eps: Annotated[float, Parameter(help="Epsilon value for numerical stability in Adam optimizer")] = 1e-8
     foreach: Annotated[Optional[bool], Parameter(help="Use foreach implementation for AdamW")] = None
     swap_optimizer: Annotated[Optional[bool], Parameter(help="Swap optimizer states to host memory.")] = False
+    fused: Annotated[
+        bool, Parameter(help="Use the NPU fused AdamW kernel (npu_apply_adam_w); requires torch_npu.")
+    ] = False
 
     def build(self, model) -> Optimizer:
         params = [p for p in model.parameters() if p.requires_grad]
@@ -56,6 +59,20 @@ class AdamWConfig(OptimConfig):
                 f"Total trainable parameters: {num_total_requires_grad / 1e6:.2f}M, total parameters: {num_total / 1e6:.2f}M"
             )
             logger.info(f"Untrainable parameters names: {untrainable_names}")
+        if self.fused:
+            if self.swap_optimizer:
+                # The fused kernel updates the swapped host moments in place: the pinned
+                # buffers round-trip to the device and one ``npu_apply_adam_w`` call per
+                # parameter replaces torch_adam's op chain.
+                optimizer = FusedSwapAdamW(
+                    params, lr=self.lr, betas=self.betas, eps=self.eps, weight_decay=self.weight_decay
+                )
+            else:
+                optimizer = FusedAdamW(
+                    params, lr=self.lr, betas=self.betas, eps=self.eps, weight_decay=self.weight_decay, foreach=False
+                )
+            optimizer.offload_non_blocking = self.offload_non_blocking
+            return optimizer
         if self.swap_optimizer:
             return SwapAdamW(
                 params,
