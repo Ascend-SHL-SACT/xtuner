@@ -7,7 +7,13 @@ from cyclopts import Parameter
 from pydantic import BaseModel, ConfigDict
 
 from transformers import PreTrainedTokenizer
-from xtuner.v1.data_proto.messages import ChatMessages, Glm52ChatMessages, Glm53ChatMessages, Qwen35ChatMessages
+from xtuner.v1.data_proto.messages import (
+    ChatMessages,
+    DeepSeekV41ChatMessages,
+    Glm52ChatMessages,
+    Glm53ChatMessages,
+    Qwen35ChatMessages,
+)
 from xtuner.v1.data_proto.templates import CHAT_TEMPLATE_MAP
 from xtuner.v1.datasets.data_item import CacheItem, DataItem
 from xtuner.v1.utils import get_logger
@@ -58,6 +64,8 @@ class OpenaiTokenizeFunction(CachableTokenizeFunction[DataItem]):
 
         if self.chat_template_name == "qwen3.5-vl":
             messages = Qwen35ChatMessages(messages=item, tools=tools)
+        elif self.chat_template_name == "deepseek_v41":
+            messages = DeepSeekV41ChatMessages(messages=item, tools=tools)
         elif self.chat_template_name == "glm5.2":
             messages = Glm52ChatMessages(messages=item, tools=tools)
         elif self.chat_template_name == "glm5.3":
@@ -98,6 +106,9 @@ class OpenaiTokenizeFunction(CachableTokenizeFunction[DataItem]):
             if self.chat_template_name in {"glm5.2", "glm5.3"}:
                 # Renderer changes are not included in the entry-point source hash.
                 _source_hash += "_literal_added_tokens_v2"
+            elif self.chat_template_name == "deepseek_v41":
+                # Renderer changes are not included in the entry-point source hash.
+                _source_hash += "_template_branches_v1"
             self._hash = f"{_tokenizer_hash}_{_template_hash}_{_source_hash}"
         else:
             assert isinstance(self._hash, str), (

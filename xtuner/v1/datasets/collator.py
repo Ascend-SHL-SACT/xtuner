@@ -1,4 +1,4 @@
-from typing import Sequence
+from typing import Sequence, cast
 
 import torch
 from typing_extensions import TypedDict
@@ -40,20 +40,23 @@ def build_text_ctx_labels(
     if isinstance(instance, dict):
         instance = [instance]
 
-    if (total_num_tokens := sum(i["num_tokens"] for i in instance)) > pack_max_length:
+    total_num_tokens = sum(i["num_tokens"] for i in instance)
+    # The packed row drops the last token before it is built, so a raw total of one token
+    # over ``pack_max_length`` still yields a row of exactly ``pack_max_length`` tokens.
+    if total_num_tokens - 1 > pack_max_length:
         logger.warning(
             f"Found packed sample with {total_num_tokens} tokens, which is larger than the `pack_max_length`"
             f"{pack_max_length}, which is unexpected for packed dataset. dropping samples from the end."
         )
 
         for drop_from in range(len(instance) - 1, -1, -1):
-            if total_num_tokens - instance[drop_from]["num_tokens"] <= pack_max_length:
+            if total_num_tokens - instance[drop_from]["num_tokens"] - 1 <= pack_max_length:
                 if drop_from != 0:
                     instance = instance[:drop_from]
                 else:
                     data_item = instance[0]
-                    data_item["input_ids"] = data_item["input_ids"][:pack_max_length]
-                    data_item["labels"] = data_item["labels"][:pack_max_length]
+                    data_item["input_ids"] = data_item["input_ids"][: pack_max_length + 1]
+                    data_item["labels"] = data_item["labels"][: pack_max_length + 1]
                     data_item["num_tokens"] = len(data_item["input_ids"])
                     instance = [data_item]
                 break
@@ -129,6 +132,124 @@ def sft_llm_collator(
             }
         )
 
+    return ret
+
+
+def pad_document_to_alignment(document: DataItem, length: int, padding_token_idx: int) -> DataItem:
+    """Append pad tokens to a document so that it has a given length.
+
+    The pads have the ignore index as their label, so they are never a target.
+
+    Args:
+        document (DataItem): One tokenized document.
+        length (int): The length the document is padded to.
+        padding_token_idx (int): Token the pads are filled with.
+
+    Returns:
+        DataItem: The padded document.
+    """
+    pad_length = length - document["num_tokens"]
+    assert pad_length >= 0, f"a document of {document['num_tokens']} tokens cannot be padded to {length}"
+    if pad_length == 0:
+        return document
+    padded = cast(DataItem, dict(document))
+    padded["input_ids"] = list(document["input_ids"]) + [padding_token_idx] * pad_length
+    padded["labels"] = list(document["labels"]) + [IGNORE_INDEX] * pad_length
+    padded["num_tokens"] = length
+    return padded
+
+
+def align_documents_to_compression(
+    instances: Sequence[DataItem], alignment: int, padding_token_idx: int
+) -> list[DataItem]:
+    """Pad the documents of one packed row so that each starts on a compression block.
+
+    A model with a compressed KV pools every ``alignment`` tokens of the row into
+    one entry. With every document length a multiple of ``alignment``, no entry
+    straddles two documents. The last document of a row is one token shorter in
+    the packed row, as its last token is never a prediction target, so it is
+    padded to one token past a multiple.
+
+    Args:
+        instances (Sequence[DataItem]): The tokenized documents of one packed row.
+        alignment (int): The pooling ratio, the number of tokens in one entry.
+        padding_token_idx (int): Token the pads are filled with.
+
+    Returns:
+        list[DataItem]: The padded documents.
+    """
+    documents = list(instances)
+    for index, document in enumerate(documents):
+        remainder = 1 if index == len(documents) - 1 else 0
+        length = document["num_tokens"] + (-document["num_tokens"] + remainder) % alignment
+        documents[index] = pad_document_to_alignment(document, length, padding_token_idx)
+    return documents
+
+
+def drop_labels_at_pads(
+    labels: torch.Tensor, boundaries: torch.Tensor, documents: Sequence[DataItem], padded: Sequence[DataItem]
+) -> None:
+    """Drop, in place, the labels at the pads the alignment appended to the documents.
+
+    The packed row shifts the labels by one position, which hands a pad the first
+    token of the next document as its target. A pad is not a prediction position.
+
+    Args:
+        labels (torch.Tensor): The shifted labels of the packed row.
+        boundaries (torch.Tensor): Start offset of each document in the row.
+        documents (Sequence[DataItem]): The documents before they were padded.
+        padded (Sequence[DataItem]): The same documents after they were padded.
+    """
+    starts = boundaries[:-1].tolist()
+    for start, document, padded_document in zip(starts, documents, padded):
+        first_pad = start + document["num_tokens"]
+        last_pad = start + padded_document["num_tokens"]
+        if first_pad < last_pad:
+            labels[0, first_pad:last_pad] = IGNORE_INDEX
+
+
+def deepseek_v41_sft_collator(
+    instances: list[list[DataItem]],
+    pack_max_length: int,
+    padding_token_idx: int,
+    pack_to_max_length: bool = True,
+    pad_chunk_size: int = 256,
+    doc_alignment: int = 2,
+) -> list[ColateItem]:
+    """The SFT collator for models with a compressed KV, such as DeepSeek-V4.1.
+
+    Each document is padded to the compression grid before the row is packed;
+    see :func:`align_documents_to_compression`.
+
+    Args:
+        instances (list[list[DataItem]]): The packed rows.
+        pack_max_length (int): Maximum number of tokens in a row.
+        padding_token_idx (int): Token the row is padded with.
+        pack_to_max_length (bool): Whether to pad a row to ``pack_max_length``.
+        pad_chunk_size (int): Length of the chunks a row's padding is split into.
+        doc_alignment (int): The pooling ratio of the model's compressed KV.
+
+    Returns:
+        list[ColateItem]: One sequence context and its labels per row.
+    """
+    ret: list[ColateItem] = []
+    for instance in instances:
+        raw = instance
+        while True:
+            documents = align_documents_to_compression(raw, doc_alignment, padding_token_idx)
+            seq_ctx, shifted_labels, kept = build_text_ctx_labels(
+                documents, pack_max_length, padding_token_idx, pack_to_max_length, pad_chunk_size
+            )
+            if len(kept) == len(raw):
+                break
+            # The alignment pushed the row past ``pack_max_length`` and whole documents were
+            # dropped from the end. The last document kept was aligned as an interior one, so
+            # the row's dropped last token leaves it one token off the compression grid; the
+            # documents are aligned again from their raw lengths, which pads the new last
+            # document to one token past a multiple.
+            raw = raw[: len(kept)]
+        drop_labels_at_pads(shifted_labels, seq_ctx.cu_seq_lens_q, raw, documents)
+        ret.append({"seq_ctx": seq_ctx, "shifted_labels": shifted_labels})
     return ret
 
 

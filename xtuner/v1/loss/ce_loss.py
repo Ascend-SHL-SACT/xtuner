@@ -1,5 +1,5 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-from typing import Annotated, Any, Literal, Sequence, cast
+from typing import Annotated, Any, ClassVar, Literal, Sequence, cast
 
 import torch
 import torch.distributed as dist
@@ -138,6 +138,7 @@ class CELossKwargs(BaseLossKwargs):
 
     shifted_labels: torch.Tensor
     loss_weight: torch.Tensor | None = None
+    sequence_fields: ClassVar[tuple[str, ...]] = ("shifted_labels", "loss_weight")
 
     def sp_split(self, sp_mesh: DeviceMesh) -> "CELossKwargs":
         self.shifted_labels = sp_split(self.shifted_labels, sp_mesh=sp_mesh, split_dim=1, padding_value=-100)

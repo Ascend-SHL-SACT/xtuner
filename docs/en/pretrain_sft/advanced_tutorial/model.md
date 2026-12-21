@@ -11,6 +11,7 @@ The following table lists the **base config classes** that define each model fam
 | `Qwen2DenseConfig` | Qwen2 Dense | Dense | `Qwen2ForCausalLM` |
 | `Qwen3DenseConfig` | Qwen3 Dense | Dense | `Qwen3ForCausalLM` |
 | `DeepSeekV3Config` | DeepSeek-V3 | MoE | `DeepseekV3ForCausalLM` |
+| `DeepSeekV41Config` | DeepSeek-V4.1 | MoE | `DeepseekV41ForCausalLM` |
 | `GptOssConfig` | GPT-OSS | MoE | `GptOssForCausalLM` |
 | `Qwen3MoEConfig` | Qwen3 MoE | MoE | `Qwen3MoeForCausalLM` |
 
@@ -27,6 +28,7 @@ The following table lists the **concrete model configs** that inherit from the b
 | `Qwen3VLTextDense4BConfig` | `Qwen3DenseConfig` | Dense (VL backbone) | ~4B parameters, for multimodal |
 | `Qwen3VLTextDense8BConfig` | `Qwen3DenseConfig` | Dense (VL backbone) | ~8B parameters, for multimodal |
 | `DeepSeekV3Config` | — | MoE | ~671B total / ~37B activated |
+| `DeepSeekV41Flash30BConfig` | `DeepSeekV41Config` | MoE | ~30B parameters, text-only |
 | `GptOss21BA3P6Config` | `GptOssConfig` | MoE | ~21B total / ~3.6B activated |
 | `GptOss117BA5P8Config` | `GptOssConfig` | MoE | ~117B total / ~5.8B activated |
 | `Qwen3MoE30BA3Config` | `Qwen3MoEConfig` | MoE | ~30B total / ~3B activated |
@@ -81,6 +83,8 @@ XTunerBaseModelConfig
 │   │       └── Qwen3Dense0P6BConfig
 │   └── MoE Models (via MoEConfig)
 │       ├── DeepSeekV3Config
+│       ├── DeepSeekV41Config
+│       │   └── DeepSeekV41Flash30BConfig
 │       ├── GptOssConfig
 │       │   ├── GptOss21BA3P6Config
 │       │   └── GptOss117BA5P8Config

@@ -9,6 +9,7 @@ current_date = datetime.now().strftime("%Y-%m-%d")
 
 CHAT_TEMPLATE_MAP = {
     "glm5.2": HybridChatTemplate(stop_words=["<|endoftext|>", "<|observation|>"], sep=""),
+    "deepseek_v41": HybridChatTemplate(stop_words=["<｜end▁of▁sentence｜>"], sep=""),
     "glm5.3": HybridChatTemplate(stop_words=["<|endoftext|>", "<|observation|>"], sep=""),
     "qwen3.5-vl": HybridChatTemplate(
         image_start_token="<|vision_start|>",

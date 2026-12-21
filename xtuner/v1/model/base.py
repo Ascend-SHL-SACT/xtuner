@@ -309,6 +309,7 @@ class TransformerConfig(XTunerBaseModelConfig):
     mesh_prefix: Annotated[str, Parameter(help="Prefix for device mesh configuration in distributed training")] = (
         "default"
     )
+    ngram_parallel_size: Annotated[int, Parameter(group="model", help="NGram parallel size")] = 1
     mtp_config: MTPConfig | None = None
 
     @model_validator(mode="before")
@@ -1471,6 +1472,16 @@ class BaseModel(nn.Module):
             if self.fsdp_mesh is not None:
                 self._float8_handler.build_reduce_mesh(self, self.fsdp_mesh)
         return self._float8_handler
+
+    @torch.no_grad()
+    def init_buffers(self):
+        """Build the buffers a resumed run does not restore from its checkpoint.
+
+        Called instead of ``init_weights`` when a run resumes from a checkpoint: the
+        parameters and the persistent buffers come from the checkpoint, and a model that
+        derives buffers after construction (rather than building them in it) rebuilds them
+        here. The default builds nothing.
+        """
 
     @torch.no_grad()
     def init_weights(self):

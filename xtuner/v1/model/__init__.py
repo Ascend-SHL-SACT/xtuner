@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 from transformers import AutoConfig
@@ -48,11 +49,24 @@ model_mapping = {
 
 def get_model_config(model_alias: str):
     lower_key_mapping = {key.lower().replace("-", "_"): value for key, value in model_mapping.items()}
+    if model_alias.lower().replace("-", "_") == "deepseek_v41_flash_30b":
+        # Imported on request: it brings in the torchtitan-npu model package.
+        from .moe.deepseek_v41.xtuner_model import DeepSeekV41Flash30BConfig
+
+        return DeepSeekV41Flash30BConfig()
     return lower_key_mapping.get(model_alias.lower().replace("-", "_"))
 
 
 def get_model_config_from_hf(model_path: Path):
     """Convert HuggingFace config to XTuner."""
+    with open(Path(model_path) / "config.json") as f:
+        hf_model_type = json.load(f).get("model_type")
+    if hf_model_type == "deepseek_v41":
+        # Transformers has no config class for this model type; the XTuner config reads
+        # ``config.json`` itself.
+        from .moe.deepseek_v41.xtuner_model import DeepSeekV41Config
+
+        return DeepSeekV41Config.from_hf(model_path)
     cfg = AutoConfig.from_pretrained(model_path, trust_remote_code=True)
 
     if cfg.model_type == "qwen3_moe":

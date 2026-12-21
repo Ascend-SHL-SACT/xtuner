@@ -1,6 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 from collections.abc import Sequence
-from typing import Any, cast
+from typing import Any, ClassVar, cast
 
 import torch
 import torch.distributed as dist
@@ -124,6 +124,7 @@ class CriticLossKwargs(BaseLossKwargs):
     returns: torch.Tensor
     old_values: torch.Tensor | None = None
     loss_weight: torch.Tensor | None = None
+    sequence_fields: ClassVar[tuple[str, ...]] = ("shifted_labels", "returns", "old_values", "loss_weight")
 
     def sp_split(self, sp_mesh: DeviceMesh) -> "CriticLossKwargs":
         self.shifted_labels = sp_split(self.shifted_labels, sp_mesh=sp_mesh, split_dim=1, padding_value=-100)

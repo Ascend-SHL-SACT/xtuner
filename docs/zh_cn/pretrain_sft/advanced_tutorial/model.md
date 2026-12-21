@@ -11,6 +11,7 @@ XTuner v1 的 `TrainEngine` 通过不同的 `TransformerConfig` 子类支持多�
 | `Qwen2DenseConfig` | Qwen2 Dense | Dense | `Qwen2ForCausalLM` |
 | `Qwen3DenseConfig` | Qwen3 Dense | Dense | `Qwen3ForCausalLM` |
 | `DeepSeekV3Config` | DeepSeek-V3 | MoE | `DeepseekV3ForCausalLM` |
+| `DeepSeekV41Config` | DeepSeek-V4.1 | MoE | `DeepseekV41ForCausalLM` |
 | `GptOssConfig` | GPT-OSS | MoE | `GptOssForCausalLM` |
 | `Qwen3MoEConfig` | Qwen3 MoE | MoE | `Qwen3MoeForCausalLM` |
 
@@ -27,6 +28,7 @@ XTuner v1 的 `TrainEngine` 通过不同的 `TransformerConfig` 子类支持多�
 | `Qwen3VLTextDense4BConfig` | `Qwen3DenseConfig` | Dense（VL 文本主干） | 约 4B 参数，用于多模态 |
 | `Qwen3VLTextDense8BConfig` | `Qwen3DenseConfig` | Dense（VL 文本主干） | 约 8B 参数，用于多模态 |
 | `DeepSeekV3Config` | — | MoE | 约 671B 总参 / 约 37B 激活 |
+| `DeepSeekV41Flash30BConfig` | `DeepSeekV41Config` | MoE | 约 30B 参数，纯文本 |
 | `GptOss21BA3P6Config` | `GptOssConfig` | MoE | 约 21B 总参 / 约 3.6B 激活 |
 | `GptOss117BA5P8Config` | `GptOssConfig` | MoE | 约 117B 总参 / 约 5.8B 激活 |
 | `Qwen3MoE30BA3Config` | `Qwen3MoEConfig` | MoE | 约 30B 总参 / 约 3B 激活 |
@@ -81,6 +83,8 @@ XTunerBaseModelConfig
 │   │       └── Qwen3Dense0P6BConfig
 │   └── MoE 模型（经由 MoEConfig）
 │       ├── DeepSeekV3Config
+│       ├── DeepSeekV41Config
+│       │   └── DeepSeekV41Flash30BConfig
 │       ├── GptOssConfig
 │       │   ├── GptOss21BA3P6Config
 │       │   └── GptOss117BA5P8Config

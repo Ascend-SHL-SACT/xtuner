@@ -210,6 +210,17 @@ class BaseRLLossKwargs(CELossKwargs):
     kl_loss_weight: torch.Tensor | None = None
     global_grad_tokens: torch.Tensor | None = None
     is_weights: torch.Tensor | None = None
+    # old_logprobs and ref_logprobs are produced by the model forward on the SP shard and
+    # already have the local width, so they are not remapped with the doc chunks.
+    sequence_fields: ClassVar[tuple[str, ...]] = (
+        "shifted_labels",
+        "loss_weight",
+        "rollout_logprobs",
+        "advantages",
+        "policy_loss_weight",
+        "kl_loss_weight",
+        "is_weights",
+    )
 
     def sp_split(self, sp_mesh: DeviceMesh) -> Self:
         # Call parent class to handle shifted_labels

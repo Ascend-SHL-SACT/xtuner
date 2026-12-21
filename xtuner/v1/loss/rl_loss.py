@@ -1,4 +1,4 @@
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 import torch.nn.functional as F
@@ -53,6 +53,7 @@ class LogProbConfig(BaseLossConfig):
 
 class LogProbKwargs(BaseLossKwargs):
     shifted_labels: torch.Tensor
+    sequence_fields: ClassVar[tuple[str, ...]] = ("shifted_labels",)
 
     def sp_split(self, sp_mesh: DeviceMesh) -> "LogProbKwargs":
         self.shifted_labels = sp_split(self.shifted_labels, sp_mesh=sp_mesh, split_dim=1, padding_value=-100)

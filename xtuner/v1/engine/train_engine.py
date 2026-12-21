@@ -61,7 +61,42 @@ class TrainStepInfo(DataBatchInfo, BatchForwardInfo):
 
 logger = get_logger()
 DEVICE = get_device()
+
+
 DEVICE_MODULE = get_torch_device_module()
+
+
+def _mem_diag_dump(phase: str) -> None:
+    """Env-gated allocator dump for memory-root-cause work (XTUNER_MEM_DIAG=1).
+
+    One line per call: torch allocated / reserved / cached-free plus the sizes
+    of cached-free blocks >= 512 MB, whose sizes identify which transients the
+    pool is stranding.
+    """
+    try:
+        stats = DEVICE_MODULE.memory_stats()
+        snapshot = DEVICE_MODULE.memory_snapshot()
+    except Exception as exc:  # noqa: BLE001  diagnostic must never break training
+        logger.warning(f"[MEMDIAG][RANK {dist.get_rank()}][{phase}] snapshot failed: {exc}")
+        return
+    alloc = stats.get("allocated_bytes.all.current", 0) / 2**30
+    resv = stats.get("reserved_bytes.all.current", 0) / 2**30
+    peak_alloc = stats.get("allocated_bytes.all.peak", 0) / 2**30
+    peak_resv = stats.get("reserved_bytes.all.peak", 0) / 2**30
+    free_sizes: dict[int, int] = {}
+    for segment in snapshot:
+        for block in segment.get("blocks", []):
+            if block.get("state") != "inactive":
+                continue
+            size_mib = int(round(block["size"] / 2**20))
+            if size_mib >= 512:
+                free_sizes[size_mib] = free_sizes.get(size_mib, 0) + 1
+    histogram = ", ".join(f"{size}MiB x{n}" for size, n in sorted(free_sizes.items(), reverse=True))
+    logger.info(
+        f"[MEMDIAG][RANK {dist.get_rank()}][{phase}] alloc={alloc:.2f}GB resv={resv:.2f}GB "
+        f"peak_alloc={peak_alloc:.2f} peak_resv={peak_resv:.2f} cached_free={resv - alloc:.2f}GB big_free=[{histogram}]"
+    )
+
 
 threading_lock = threading.Lock()
 
@@ -209,6 +244,7 @@ class TrainEngine:
         Args:
             data_batches (List[Dict]): The input data batches for the training step.
         """
+        _mem_diag = os.environ.get("XTUNER_MEM_DIAG", "0") == "1"
         self._maybe_precompute_float8_dynamic_scale_for_fsdp()
 
         intra_layer_micro_batch = self.intra_layer_micro_batch
@@ -258,7 +294,11 @@ class TrainEngine:
 
             loss = self._get_total_loss(output)
             note_grad_offload_backward()
+            if _mem_diag:
+                _mem_diag_dump(f"fwd{micro_batch_iter}")
             loss.backward()
+            if _mem_diag:
+                _mem_diag_dump(f"bwd{micro_batch_iter}")
             # Logging must not retain checkpoint contexts from completed backwards.
             # Detaching here leaves accumulated parameter gradients untouched.
             loss = loss.detach()
@@ -283,6 +323,9 @@ class TrainEngine:
 
     def init_model_weights(self):
         self.model.init_weights()
+
+    def init_model_buffers(self):
+        self.model.init_buffers()
 
     @_no_grad
     def clip_grad_norm(self, do_clip: bool = True, dtype=torch.float32):
