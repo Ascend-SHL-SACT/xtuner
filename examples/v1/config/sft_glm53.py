@@ -108,6 +108,9 @@ if optimizer == "muon":
         lr=lr,
         clip_grad_mode="all",
         lm_head_lr=lr / (model_cfg.hidden_size**0.5),
+        # MuonConfig.swap_optimizer: Muon momentum and AdamW m,v stay in pinned host memory
+        # (MUON_SWAP_OPTIMIZER=1 enables it).
+        swap_optimizer=_get_bool_env("MUON_SWAP_OPTIMIZER", False),
     )
 elif optimizer == "adamw":
     optim_cfg = AdamWConfig(
@@ -124,9 +127,28 @@ fsdp_cfg = FSDPConfig(
     torch_compile=_get_bool_env("TORCH_COMPILE", False),
 )
 
+# GLM-5.3-Flash-30B ships config/tokenizer only (no weights): the default run
+# random-initializes via `init_model_weights`; set LOAD_FROM to a real weight
+# dir to load.
+load_from = os.environ.get("LOAD_FROM") or None
+# HF export knobs only apply when LOAD_FROM *looks like* an HF checkpoint dir
+# (carries config.json): glm53's hf_config is None otherwise, so the trainer's
+# _can_save_hf assert would fire at startup unless they stay None.
+_hf_like = load_from is not None and os.path.exists(os.path.join(load_from, "config.json"))
+
+
+def _hf_knob(name: str, default: str) -> int | None:
+    if not _hf_like:
+        return None
+    return int(os.environ.get(name, default))
+
+
+hf_interval = _hf_knob("HF_INTERVAL", "200")
+hf_max_keep = _hf_knob("HF_MAX_KEEP", "3")
+
 trainer = TrainerConfig(
     model_cfg=model_cfg,
-    load_from=GLM5_3_MODEL_PATH,
+    load_from=load_from,
     tokenizer_path=GLM5_3_MODEL_PATH,
     strict_load=_get_bool_env("STRICT_LOAD", True),
     optim_cfg=optim_cfg,
@@ -141,8 +163,8 @@ trainer = TrainerConfig(
     load_checkpoint_cfg=LoadCheckpointConfig(checkpoint_path=os.environ.get("LOAD_CHECKPOINT_PATH")),
     checkpoint_interval=int(os.environ.get("CHECKPOINT_INTERVAL", "200")),
     checkpoint_maxkeep=int(os.environ.get("CHECKPOINT_MAX_KEEP", "3")),
-    hf_interval=int(os.environ.get("HF_INTERVAL", "200")),
-    hf_max_keep=int(os.environ.get("HF_MAX_KEEP", "3")),
+    hf_interval=hf_interval,
+    hf_max_keep=hf_max_keep,
     work_dir=work_dir,
     profile_memory=_get_bool_env("PROFILE_MEMORY", False),
     profile_time=_get_bool_env("PROFILE_TIME", False),
