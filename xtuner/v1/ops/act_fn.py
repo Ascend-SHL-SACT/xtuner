@@ -346,11 +346,16 @@ class _TorchClampedSwigluFaceFn(torch.autograd.Function):
         return dx, None, None
 
 
-def _fused_gated_clamped_silu(limit: float) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
+def _fused_gated_clamped_silu(
+    limit: float, act_fn: Callable[[torch.Tensor], torch.Tensor]
+) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
     """Build the NPU fused callable for ``(gate, up) -> silu(gate.clamp(max=L)) * up.clamp(±L)``.
 
     Args:
         limit (float): ``swiglu_limit`` clamp bound.
+        act_fn (Callable[[torch.Tensor], torch.Tensor]): The gate activation resolved by
+            ``get_gated_act_fn``; serves foreign-device tensors, whose device the
+            process-level latch cannot judge.
 
     Returns:
         Callable[[torch.Tensor, torch.Tensor], torch.Tensor]: The activation; any pair the
@@ -358,6 +363,12 @@ def _fused_gated_clamped_silu(limit: float) -> Callable[[torch.Tensor, torch.Ten
     """
 
     def _act(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+        if gate.device.type != _DEVICE:
+            # Foreign-device tensors (CPU tensors on an NPU build, e.g. the vision
+            # tower's CPU-side tests) keep the eager chain: the process latch is
+            # device-level, so the fused gate cannot judge them and the triton
+            # launch would neither reject nor compute them correctly.
+            return act_fn(gate.clamp(max=limit)) * up.clamp(min=-limit, max=limit)
         if _gated_fused_ok(gate, up):
             gc, uc = gate.contiguous(), up.contiguous()
             if _FUSED_CLAMPED_ACT:
@@ -927,7 +938,7 @@ def get_gated_act_fn(hidden_act: str, swiglu_limit: float | None = None) -> Call
         # Silu + Mul); any width and 16/32-bit dtype are served, and a pair the
         # fused gate cannot accept (mixed dtypes, mismatched shapes, empty)
         # routes to the canonical torch face.
-        return _fused_gated_clamped_silu(swiglu_limit)
+        return _fused_gated_clamped_silu(swiglu_limit, act_fn)
     return lambda gate, up: act_fn(gate.clamp(max=swiglu_limit)) * up.clamp(min=-swiglu_limit, max=swiglu_limit)
 
 
